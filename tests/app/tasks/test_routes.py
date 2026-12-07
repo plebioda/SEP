@@ -1239,6 +1239,63 @@ async def test_stream_file_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "executor_path"),
+    [
+        ("backup.sql", "/output/backup.sql"),
+        ("/backup.sql", "/output/backup.sql"),
+        ("logs/../backup.sql", "/output/backup.sql"),
+        ("dumps/", "/output/dumps"),
+        ("", "/output"),
+    ],
+    ids=["plain", "leading-slash", "dot-dot-inside", "directory", "whole-folder"],
+)
+async def test_stream_file_hands_executor_normalized_path(
+    test_client, mock_executor, created_task_with_history, path, executor_path
+):
+    """Assert a path inside the output folder reaches the executor normalized."""
+
+    async def mock_stream():
+        yield b"file content"
+
+    mock_executor.stream_file = MagicMock(return_value=mock_stream())
+    response = test_client.get(
+        f"/history/{created_task_with_history.id}/file/", params={"path": path}
+    )
+    assert response.status_code == status.HTTP_200_OK
+    assert mock_executor.stream_file.call_args.args[1] == executor_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["../script", "/../script", "logs/../../script", "..", "../output_other/x"],
+    ids=["parent", "leading-slash-parent", "nested-parent", "bare-parent", "sibling"],
+)
+async def test_stream_file_refuses_path_outside_output_folder(
+    test_client, mock_executor, created_task_with_history, path
+):
+    """Assert a path resolving outside the output folder never reaches the executor."""
+    response = test_client.get(
+        f"/history/{created_task_with_history.id}/file/", params={"path": path}
+    )
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    mock_executor.stream_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stream_file_refuses_percent_encoded_parent(
+    test_client, mock_executor, created_task_with_history
+):
+    """Assert a percent-encoded ``..`` is refused once the query string is decoded."""
+    response = test_client.get(
+        f"/history/{created_task_with_history.id}/file/?path=%2e%2e%2fscript"
+    )
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    mock_executor.stream_file.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_stop_task_pending_with_celery_id(
     test_client, session, created_task_with_history
 ):
