@@ -24,18 +24,21 @@ from starlette.status import (
     HTTP_200_OK,
     HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
+    HTTP_405_METHOD_NOT_ALLOWED,
 )
 
 from app.core.security import crypto_timestamp_serializer
 from app.extensions.apps.framework.base import BaseApp
+from app.extensions.apps.om_bootstrap.dispatch import ARTIFACT_TYPE, step_scripts_dir
 from app.extensions.artifact_constants import (
     ARTIFACT_DOWNLOAD_SALT,
     STATIC_ARTIFACT_BASE_DIRS,
 )
-from app.extensions.routes.artifacts import collect_base_dirs
+from app.extensions.routes.artifacts import collect_base_dirs, collect_single_use_types
 from app.extensions.snippets.constants import ARTIFACT_TYPE_SNIPPET
 
 _SNIPPETS_DIR_TARGET = "app.extensions.snippets.config.snippets_settings.SNIPPETS_DIR"
+_OM_BOOTSTRAP_TEMPDIR_TARGET = "app.extensions.apps.om_bootstrap.dispatch.gettempdir"
 
 
 def _make_token(payload: dict, salt: str = ARTIFACT_DOWNLOAD_SALT) -> str:
@@ -132,6 +135,34 @@ class TestCollectBaseDirs:
         assert "dipper" not in STATIC_ARTIFACT_BASE_DIRS
 
 
+class TestCollectSingleUseTypes:
+    """Cover the registry flatten that builds the single-use artifact set."""
+
+    def test_flattens_every_apps_single_use_types(self, mocker) -> None:
+        """Merge the single-use types every registered app declares."""
+        first = BaseApp(
+            name="first",
+            uri_path="/first",
+            artifact_base_dirs={
+                "kept": lambda: Path("/tmp/kept"),
+                "once": lambda: Path("/tmp/once"),
+            },
+            single_use_artifact_types=frozenset({"once"}),
+        )
+        second = BaseApp(
+            name="second",
+            uri_path="/second",
+            artifact_base_dirs={"twice": lambda: Path("/tmp/twice")},
+            single_use_artifact_types=frozenset({"twice"}),
+        )
+        mocker.patch(
+            "app.extensions.routes.artifacts.get_app_registry",
+            return_value=[first, second],
+        )
+
+        assert collect_single_use_types() == {"once", "twice"}
+
+
 class TestDownloadArtifact:
     """Tests for the GET /artifacts/download/{token} endpoint."""
 
@@ -168,6 +199,54 @@ class TestDownloadArtifact:
             response = test_client.get(f"/artifacts/download/{token}")
 
         assert response.status_code == HTTP_200_OK
+
+    def test_single_use_artifact_is_served_once(self, test_client, tmp_path):
+        """Serve an Operations step script once, then answer 404 for it."""
+        with patch(_OM_BOOTSTRAP_TEMPDIR_TARGET, return_value=str(tmp_path)):
+            script = step_scripts_dir() / "run_host_step.sh"
+            script.write_text("#!/bin/sh\necho step\n")
+            token = _make_token(
+                {"type": ARTIFACT_TYPE, "filename": script.name, "md5": "abc123"}
+            )
+
+            first = test_client.get(f"/artifacts/download/{token}")
+            second = test_client.get(f"/artifacts/download/{token}")
+
+        assert first.status_code == HTTP_200_OK
+        assert first.content == b"#!/bin/sh\necho step\n"
+        assert not script.exists()
+        assert second.status_code == HTTP_404_NOT_FOUND
+
+    def test_head_does_not_consume_a_single_use_artifact(self, test_client, tmp_path):
+        """Refuse ``HEAD`` and keep the step script for the ``GET`` that follows."""
+        with patch(_OM_BOOTSTRAP_TEMPDIR_TARGET, return_value=str(tmp_path)):
+            script = step_scripts_dir() / "run_host_step.sh"
+            script.write_text("#!/bin/sh\necho step\n")
+            token = _make_token(
+                {"type": ARTIFACT_TYPE, "filename": script.name, "md5": "abc123"}
+            )
+
+            head = test_client.head(f"/artifacts/download/{token}")
+            kept = script.exists()
+            get = test_client.get(f"/artifacts/download/{token}")
+
+        assert head.status_code == HTTP_405_METHOD_NOT_ALLOWED
+        assert kept
+        assert get.status_code == HTTP_200_OK
+
+    def test_reusable_artifact_survives_its_download(self, test_client, tmp_path):
+        """Keep a file whose type no app declares single-use."""
+        script_file = tmp_path / "collect.sh"
+        script_file.write_text("#!/bin/bash\necho dipper")
+        token = _make_token({"type": "dipper", "filename": "collect.sh", "md5": "d"})
+
+        with patch("app.extensions.apps.dipper.app.DIPPER_PAYLOADS_DIR", tmp_path):
+            first = test_client.get(f"/artifacts/download/{token}")
+            second = test_client.get(f"/artifacts/download/{token}")
+
+        assert first.status_code == HTTP_200_OK
+        assert second.status_code == HTTP_200_OK
+        assert script_file.exists()
 
     def test_expired_token_returns_400(self, test_client, tmp_path):
         """Reject with 400 once the token is older than the configured TTL.
