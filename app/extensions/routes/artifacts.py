@@ -21,6 +21,7 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from itsdangerous import BadSignature, SignatureExpired
+from starlette.background import BackgroundTask
 
 from app.core.exceptions import HTTPBadRequestException, HTTPNotFoundException
 from app.core.security import crypto_timestamp_serializer
@@ -58,12 +59,29 @@ def collect_base_dirs() -> dict[str, Callable[[], Path]]:
     return base_dirs
 
 
+def collect_single_use_types() -> frozenset[str]:
+    """Collect every registered app's ``single_use_artifact_types`` into one set.
+
+    :return: The artifact types whose file is deleted once it has been sent.
+    """
+    return frozenset(
+        artifact_type
+        for app in get_app_registry()
+        for artifact_type in app.single_use_artifact_types
+    )
+
+
 _BASE_DIRS = collect_base_dirs()
+_SINGLE_USE_TYPES = collect_single_use_types()
 
 
 @router.get("/download/{token}")
 async def download_artifact(token: str) -> FileResponse:
     """Serve an artifact file identified by a signed, time-limited token.
+
+    A file of a type an app declares in ``single_use_artifact_types`` is deleted
+    once its whole body has been sent, so a second request for it finds no file.
+    The route answers ``GET`` only, so a ``HEAD`` cannot consume the file.
 
     :param token: A signed token encoding the artifact type, filename, and MD5 digest.
     :type token: str
@@ -97,4 +115,9 @@ async def download_artifact(token: str) -> FileResponse:
     if not resolved.is_file():
         raise HTTPNotFoundException
 
-    return FileResponse(resolved, filename=filename)
+    background = (
+        BackgroundTask(resolved.unlink, missing_ok=True)
+        if artifact_type in _SINGLE_USE_TYPES
+        else None
+    )
+    return FileResponse(resolved, filename=filename, background=background)
