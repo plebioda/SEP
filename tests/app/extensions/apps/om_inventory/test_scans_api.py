@@ -176,6 +176,142 @@ class TestRequestScan:
         delay.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_a_run_records_its_subjects_hosts_as_its_scope(
+        self, api: AsyncClient, session: AsyncSession
+    ) -> None:
+        """Record the subjects' hosts as the run's scope, so single-flight is per host.
+
+        :param api: The authenticated client.
+        :param session: The database session the route shares.
+        """
+        with patch.object(celery_module.run_om_scan, "delay"):
+            await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "managed",
+                    "cluster_id": "cl-1",
+                    "idempotency_key": "cl-1:managed:1",
+                    "subjects": [
+                        {"subject_kind": "member", "subject_key": "m-2", "host": "b"},
+                        {"subject_kind": "member", "subject_key": "m-1", "host": "a"},
+                    ],
+                },
+            )
+
+        (run,) = await ProbeRunManager.list(session)
+        assert run.scope == ["a", "b"]
+
+    @pytest.mark.asyncio
+    async def test_a_cluster_scan_rides_an_in_flight_scan(
+        self, api: AsyncClient, session: AsyncSession
+    ) -> None:
+        """Return the in-flight scan of the same cluster for a fresh-key cadence tick.
+
+        :param api: The authenticated client.
+        :param session: The database session the route shares.
+        """
+        subjects = [{"subject_kind": "member", "subject_key": "m-1", "host": "a"}]
+        with patch.object(celery_module.run_om_scan, "delay") as delay:
+            first = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "managed",
+                    "cluster_id": "cl-1",
+                    "idempotency_key": "cl-1:managed:1",
+                    "subjects": subjects,
+                },
+            )
+            second = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "managed",
+                    "cluster_id": "cl-1",
+                    "idempotency_key": "cl-1:managed:2",
+                    "subjects": subjects,
+                },
+            )
+
+        assert first.json()["run_id"] == second.json()["run_id"]
+        assert len(await ProbeRunManager.list(session)) == 1
+        delay.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_cluster_scan_does_not_ride_a_different_cluster(
+        self, api: AsyncClient, session: AsyncSession
+    ) -> None:
+        """Scan a second cluster on its own run, its hosts not overlapping the first.
+
+        :param api: The authenticated client.
+        :param session: The database session the route shares.
+        """
+        with patch.object(celery_module.run_om_scan, "delay") as delay:
+            first = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "managed",
+                    "cluster_id": "cl-1",
+                    "idempotency_key": "cl-1:managed:1",
+                    "subjects": [
+                        {"subject_kind": "member", "subject_key": "m-1", "host": "a"}
+                    ],
+                },
+            )
+            second = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "managed",
+                    "cluster_id": "cl-2",
+                    "idempotency_key": "cl-2:managed:1",
+                    "subjects": [
+                        {"subject_kind": "member", "subject_key": "m-9", "host": "z"}
+                    ],
+                },
+            )
+
+        run_ids = {first.json()["run_id"], second.json()["run_id"]}
+        assert first.json()["run_id"] != second.json()["run_id"]
+        assert {call.args[0] for call in delay.call_args_list} == run_ids
+
+    @pytest.mark.asyncio
+    async def test_an_operation_check_sharing_a_host_is_not_ridden(
+        self, api: AsyncClient, session: AsyncSession
+    ) -> None:
+        """Keep each operation check on its own run rather than riding another's.
+
+        Single-flight gates on a cluster, and a check is keyed and scoped to its own
+        operation, so two checks sharing a host still get a run each.
+
+        :param api: The authenticated client.
+        :param session: The database session the route shares.
+        """
+        first_operation = str(uuid4())
+        second_operation = str(uuid4())
+        subjects = [{"subject_kind": "member", "subject_key": "m-1", "host": "a"}]
+        with patch.object(celery_module.run_om_scan, "delay") as delay:
+            first = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "install_check",
+                    "operation_id": first_operation,
+                    "idempotency_key": f"{first_operation}:1",
+                    "subjects": subjects,
+                },
+            )
+            second = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": "install_check",
+                    "operation_id": second_operation,
+                    "idempotency_key": f"{second_operation}:1",
+                    "subjects": subjects,
+                },
+            )
+
+        run_ids = {first.json()["run_id"], second.json()["run_id"]}
+        assert first.json()["run_id"] != second.json()["run_id"]
+        assert {call.args[0] for call in delay.call_args_list} == run_ids
+
+    @pytest.mark.asyncio
     async def test_an_operation_id_is_recorded_as_a_uuid(
         self, api: AsyncClient, session: AsyncSession
     ) -> None:

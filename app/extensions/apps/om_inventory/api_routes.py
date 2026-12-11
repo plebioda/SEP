@@ -613,12 +613,7 @@ async def trigger_probe(
         )
 
     run = await _queue_sweep(session, node_ids)
-    return ProbeRunAccepted(
-        run_id=run.id,
-        status=str(run.status),
-        started_at=run.started_at,
-        scope=run.scope,
-    )
+    return _accepted(run)
 
 
 async def _queue_sweep(
@@ -642,6 +637,20 @@ async def _queue_sweep(
         await fail_running_run(session, run.id, QUEUE_UNAVAILABLE_DETAIL)
         raise HTTPServiceUnavailableException(detail=QUEUE_UNAVAILABLE_DETAIL) from exc
     return run
+
+
+def _accepted(run: ProbeRun) -> ProbeRunAccepted:
+    """Return a run's acceptance, as its queue and dedup paths all report it.
+
+    :param run: The queued, already-recorded, or in-flight run to report.
+    :return: The run's id, status, start and scope, as a ``202`` acceptance.
+    """
+    return ProbeRunAccepted(
+        run_id=run.id,
+        status=str(run.status),
+        started_at=run.started_at,
+        scope=run.scope,
+    )
 
 
 def _operation_uuid(operation_id: str | None) -> UUID | None:
@@ -672,9 +681,12 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
     cadence, or an operation's subject before a step runs. A repeat carrying the same
     idempotency key finds the run already recorded under it rather than starting a
     second, so a retried request fulfils once; the unique key settles a race between
-    two requests arriving together. Admins act in Operations for MongoDB, so the route
-    is admin-gated, and it also admits the service principal, which is how the
-    scheduler and the driver call it.
+    two requests arriving together. A managed cluster's cadence re-requests under a
+    fresh key each tick, so that key cannot fold a tick into one still running: a
+    cluster scan rides the in-flight scan of the same cluster instead, which also
+    reaps a run whose worker is gone, so a stalled scan cannot stack ticks behind it.
+    Admins act in Operations for MongoDB, so the route is admin-gated, and it also
+    admits the service principal, which is how the scheduler and the driver call it.
 
     Answered with ``202``: a scan dispatches host work and is never performed on the
     request path. The subjects the scan collects on are persisted with the run so
@@ -686,19 +698,27 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
     :param session: The database session.
     :raises HTTPServiceUnavailableException: When ``ENABLED`` is off, or the scan
         could not be queued, in which case its run is recorded failed.
-    :return: The queued, or already-recorded, scan run.
+    :return: The queued, already-recorded, or in-flight scan run.
     """
     if not om_inventory_settings.ENABLED:
         raise HTTPServiceUnavailableException(detail=SWITCHED_OFF_DETAIL)
 
     existing = await run_by_idempotency_key(session, body.idempotency_key)
     if existing is not None:
-        return ProbeRunAccepted(
-            run_id=existing.id,
-            status=str(existing.status),
-            started_at=existing.started_at,
-            scope=existing.scope,
+        return _accepted(existing)
+
+    node_ids = sorted({subject.host for subject in body.subjects})
+    # Only a cluster's cadence re-requests under fresh keys; an operation check is
+    # keyed and scoped to its own run, so single-flight is gated on cluster_id.
+    if body.cluster_id is not None and node_ids:
+        blocking = await conflicting_run(
+            session,
+            node_ids,
+            profile=body.profile,
+            stale_after=om_inventory_settings.STALE_RUN_AFTER,
         )
+        if blocking is not None:
+            return _accepted(blocking)
 
     try:
         run = await ProbeRunManager.save(
@@ -708,6 +728,7 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
                 idempotency_key=body.idempotency_key,
                 requested_by_operation=_operation_uuid(body.operation_id),
                 subjects=[subject.model_dump(mode="json") for subject in body.subjects],
+                scope=node_ids or None,
                 updated_at=utc_now(),
             ),
         )
@@ -717,12 +738,7 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
         won = await run_by_idempotency_key(session, body.idempotency_key)
         if won is None:
             raise
-        return ProbeRunAccepted(
-            run_id=won.id,
-            status=str(won.status),
-            started_at=won.started_at,
-            scope=won.scope,
-        )
+        return _accepted(won)
 
     try:
         run_om_scan.delay(str(run.id))
@@ -730,12 +746,7 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
         logger.exception("OM inventory: could not queue scan %s", run.id)
         await fail_running_run(session, run.id, QUEUE_UNAVAILABLE_DETAIL)
         raise HTTPServiceUnavailableException(detail=QUEUE_UNAVAILABLE_DETAIL) from exc
-    return ProbeRunAccepted(
-        run_id=run.id,
-        status=str(run.status),
-        started_at=run.started_at,
-        scope=run.scope,
-    )
+    return _accepted(run)
 
 
 @router.get("/observations/{subject_key}")
