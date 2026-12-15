@@ -131,11 +131,12 @@ CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
         ScanProfile.INSTALL_CHECK,
         ScanProfile.MANAGED,
         ScanProfile.UNINSTALL_CHECK,
+        ScanProfile.RELEASE_CHECK,
     }
 )
-"""The scan profiles that run the agent capability probe: the import and install gates
-read it, the managed sweep surfaces it in the nodes view, and uninstall readiness gates
-on it."""
+"""The scan profiles that run the agent capability probe: the import, install and release
+gates read it, the managed sweep surfaces it in the nodes view, and uninstall readiness
+gates on it."""
 
 HEARTBEAT_INTERVAL = RUN_LEASE / 4
 """How often a sweep writes its run to show it is alive."""
@@ -1683,6 +1684,20 @@ def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     return {"agent": agent}
 
 
+def _release_check_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify a release candidate's agent elevation from the host's capability report.
+
+    A release gates on each data-bearing member's agent being able to become root to drop
+    the automation user, so its only fact is the host-wide agent elevation, read without a
+    database login so a member whose mongod is stopped still reports whether its agent can
+    elevate. A host whose probe ran no capability report yields no facts.
+
+    :param host_record: The host's own probe record, carrying the capability report.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    return _probe_facts_from_record(_agent_facts(host_record))
+
+
 def _uninstall_check_facts(
     record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -1844,6 +1859,8 @@ async def _ingest_subjects(
             probe_facts = _uninstall_check_facts(record, host_record)
         elif profile is ScanProfile.IMPORT_CHECK:
             probe_facts = _import_check_facts(record, host_record)
+        elif profile is ScanProfile.RELEASE_CHECK:
+            probe_facts = _release_check_facts(host_record)
         else:
             if subject.service_id is not None and not _answered(record):
                 logger.info(
