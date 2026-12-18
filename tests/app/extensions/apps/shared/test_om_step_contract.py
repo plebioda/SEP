@@ -52,14 +52,14 @@ class TestAuthorisePrivilege:
 
     @pytest.mark.parametrize(
         "measured",
-        [AgentElevation.ROOT, AgentElevation.SUDO_ALL, AgentElevation.SUDO_LIMITED],
+        [AgentElevation.ROOT, AgentElevation.SUDO_ALL],
     )
     def test_allows_a_root_step_where_elevation_grants_root(
         self, measured: AgentElevation
     ) -> None:
-        """Allow a ``ROOT`` step where the host can actually elevate.
+        """Allow a ``ROOT`` step where the host elevates to unrestricted root.
 
-        :param measured: A measured elevation that grants root.
+        :param measured: A measured elevation that grants unrestricted root.
         """
         assert authorise_privilege(_ROOT_STEP, measured) is None
 
@@ -67,13 +67,14 @@ class TestAuthorisePrivilege:
         "case",
         [
             (AgentElevation.BLOCKED_NO_NEW_PRIVILEGES, True),
+            (AgentElevation.SUDO_LIMITED, False),
             (AgentElevation.NONE, False),
         ],
     )
-    def test_refuses_a_root_step_where_nothing_elevates(
+    def test_refuses_a_root_step_where_elevation_does_not_grant_root(
         self, case: tuple[AgentElevation, bool]
     ) -> None:
-        """Refuse a ``ROOT`` step before submit where nothing elevates, naming the reason.
+        """Refuse a ``ROOT`` step before submit unless the host grants root, naming the reason.
 
         The structured decision names ``NoNewPrivileges`` only for that measured
         fact, which no other elevation state can be mistaken for.

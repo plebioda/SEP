@@ -205,9 +205,7 @@ class PrivilegeDecision:
     no_new_privileges: bool
 
 
-_ELEVATION_GRANTS_ROOT = frozenset(
-    {AgentElevation.ROOT, AgentElevation.SUDO_ALL, AgentElevation.SUDO_LIMITED}
-)
+_ELEVATION_GRANTS_ROOT = frozenset({AgentElevation.ROOT, AgentElevation.SUDO_ALL})
 
 
 def authorise_privilege(
@@ -215,9 +213,11 @@ def authorise_privilege(
 ) -> PrivilegeDecision | None:
     """Refuse a step whose declared privilege the measured capability does not grant.
 
-    Fail-closed: a ``ROOT`` step on a host whose measured elevation cannot elevate is
-    refused here, before submit, so an undeclared privilege is never exercised. A
-    ``NONE`` step is always allowed.
+    Fail-closed: a ``ROOT`` step is allowed only where the host elevates to
+    unrestricted root (``ROOT`` or ``SUDO_ALL``). ``SUDO_LIMITED`` grants ``sudo``
+    for only specific commands, which cannot be shown to cover the step, so it is
+    refused here before submit, as is any state that cannot elevate. A ``NONE`` step
+    is always allowed.
 
     :param contract: The step's declared contract.
     :param measured: The host's measured elevation capability.
