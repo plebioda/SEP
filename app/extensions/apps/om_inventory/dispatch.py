@@ -49,6 +49,7 @@ from app.extensions.apps.om_inventory import payload as payload_pkg
 from app.extensions.apps.om_inventory.config import om_inventory_settings
 from app.extensions.apps.om_inventory.mapping import MappedService
 from app.extensions.apps.om_inventory.models import ScanFailure
+from app.extensions.apps.shared.om.capability import build_capability_script
 from app.extensions.apps.shared.om.task_failure import (
     describe_task_failure,
     failed_step,
@@ -73,6 +74,9 @@ PREPARE_ENV_STEP = NomadStep.PREPARE_ENV
 #: The payload's only third-party import, installed into the executor's venv by the
 #: run-python job template's prestart step.
 REQUIREMENTS = "pymongo>=4.6,<5"
+#: Added to the payload's requirements for a scan that reads PBM facts: the connection
+#: resolver parses a PBM agent's config file with it. Imported lazily in the payload.
+PBM_REQUIREMENT = "PyYAML"
 #: Prefix for this app's Nomad job ids, so a OM run is identifiable in Nomad.
 JOB_ID_PREFIX = "om"
 #: Meta key naming the run that dispatched a probe. The tasks API compares it when it
@@ -346,38 +350,70 @@ def record_key(service_id: str | None, service_name: str | None) -> str:
     return service_id or service_name or ""
 
 
-def build_config(entries: list[MappedService]) -> str:
+def build_config(
+    entries: list[MappedService],
+    scan_units: list[str] | None = None,
+    *,
+    collect_removal: bool = False,
+    collect_capability: bool = False,
+    collect_pbm: bool = False,
+    pbm_read: bool = False,
+) -> str:
     """Build the payload config for one executor host's targets.
 
     :param entries: The resolved services this host serves.
+    :param scan_units: The systemd units a scan reads with ``systemctl show``. ``None``
+        on the monitored sweep, which leaves the config, and so the payload's work,
+        unchanged.
+    :param collect_removal: Whether the payload also reports the install marker, owned
+        packages and removal sizes an uninstall-readiness scan needs. ``False`` on every
+        other profile, which leaves the payload's work unchanged.
+    :param collect_capability: Whether the payload also runs the agent capability probe,
+        so the scan measures the agent's elevation and username. ``False`` on a profile
+        that does not gate on or surface elevation.
+    :param collect_pbm: Whether the payload also collects PBM host facts, credential-free.
+        ``True`` on every scan profile, ``False`` on the monitored sweep.
+    :param pbm_read: Whether this host reads the cluster's PBM state. ``True`` only on the
+        host a cluster subject names, so the cluster read runs once per managed scan.
     :return: The JSON config placed in ``meta.config``.
     """
-    return json.dumps(
-        {
-            "targets": [
-                {
-                    "service": entry.service.name,
-                    # PMM's service id, echoed back by the payload on this target's
-                    # record and what parse_ndjson / _record_for key on — see
-                    # record_key. The name alone is not unique per node.
-                    "service_id": entry.service.external_id,
-                    # The node name is preferred over the address: in a sidecar
-                    # deployment pmm-agent registers the node with its own container
-                    # address while naming it after the database container, so the
-                    # address reaches the agent where nothing listens on the DB port.
-                    "host": entry.service.node_name or entry.service.node_address,
-                    "port": entry.service.port,
-                }
-                for entry in entries
-            ],
-            "probe_database": om_inventory_settings.PROBE_DATABASE,
-            "connect_timeout_ms": om_inventory_settings.CONNECT_TIMEOUT * 1000,
-            "repo_url": om_inventory_settings.REPO_URL,
-            "repo_timeout": om_inventory_settings.REPO_TIMEOUT,
-        },
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    config: dict[str, Any] = {
+        "targets": [
+            {
+                "service": entry.service.name,
+                # PMM's service id, echoed back by the payload on this target's
+                # record and what parse_ndjson / _record_for key on — see
+                # record_key. The name alone is not unique per node.
+                "service_id": entry.service.external_id,
+                # The node name is preferred over the address: in a sidecar
+                # deployment pmm-agent registers the node with its own container
+                # address while naming it after the database container, so the
+                # address reaches the agent where nothing listens on the DB port.
+                "host": entry.service.node_name or entry.service.node_address,
+                "port": entry.service.port,
+            }
+            for entry in entries
+        ],
+        "probe_database": om_inventory_settings.PROBE_DATABASE,
+        "connect_timeout_ms": om_inventory_settings.CONNECT_TIMEOUT * 1000,
+        "repo_url": om_inventory_settings.REPO_URL,
+        "repo_timeout": om_inventory_settings.REPO_TIMEOUT,
+    }
+    if scan_units is not None:
+        config["scan_units"] = list(scan_units)
+    if collect_removal:
+        config["collect_removal"] = True
+    if collect_capability:
+        # The elevation and username are host-wide and path-independent, so the
+        # per-member file tests are left empty.
+        config["capability_probe"] = build_capability_script(
+            config_path="", keyfile_path=""
+        )
+    if collect_pbm:
+        config["collect_pbm"] = True
+    if pbm_read:
+        config["pbm_read"] = True
+    return json.dumps(config, separators=(",", ":"), sort_keys=True)
 
 
 def parse_ndjson(
@@ -607,6 +643,12 @@ async def probe_host(
     executor_host: str,
     entries: list[MappedService],
     run_id: UUID | None = None,
+    scan_units: list[str] | None = None,
+    *,
+    collect_removal: bool = False,
+    collect_capability: bool = False,
+    collect_pbm: bool = False,
+    pbm_read: bool = False,
 ) -> HostProbeResult:
     """Dispatch the probe to one executor host and collect its records.
 
@@ -617,8 +659,20 @@ async def probe_host(
     :param executor_host: The host to run on.
     :param entries: The resolved services this host serves.
     :param run_id: The run dispatching it, stored as :data:`RUN_META_KEY`.
+    :param scan_units: The systemd units a scan reads on the host; ``None`` on the
+        monitored sweep, which leaves the dispatch unchanged.
+    :param collect_removal: Whether to request the uninstall-readiness removal facts;
+        ``False`` on every other profile.
+    :param collect_capability: Whether to run the agent capability probe; ``False`` on a
+        profile that does not gate on or surface elevation.
+    :param collect_pbm: Whether to collect PBM host facts; ``True`` on every scan profile.
+    :param pbm_read: Whether this host reads the cluster's PBM state; ``True`` only on the
+        host a cluster subject names.
     :return: The host's probe outcome.
     """
+    # PyYAML resolves a PBM agent whose connection string is in a config file; it is
+    # imported lazily, so the monitored sweep that reads no PBM facts does not carry it.
+    requirements = f"{REQUIREMENTS}\n{PBM_REQUIREMENT}" if collect_pbm else REQUIREMENTS
     result = HostProbeResult(executor_host=executor_host)
     # Monotonic: a wall clock stepped by NTP mid-sweep would report a negative
     # duration, and this number is only ever read as an interval.
@@ -631,8 +685,15 @@ async def probe_host(
                     json={
                         "meta": {
                             "target": executor_host,
-                            "config": build_config(entries),
-                            "requirements": REQUIREMENTS,
+                            "config": build_config(
+                                entries,
+                                scan_units,
+                                collect_removal=collect_removal,
+                                collect_capability=collect_capability,
+                                collect_pbm=collect_pbm,
+                                pbm_read=pbm_read,
+                            ),
+                            "requirements": requirements,
                             "_job_id_prefix": JOB_ID_PREFIX,
                             **({RUN_META_KEY: str(run_id)} if run_id else {}),
                         },
@@ -739,6 +800,12 @@ async def probe_all(
     executor_hosts: Iterable[str] = (),
     on_host_done: Callable[[HostProbeResult], Awaitable[None]] | None = None,
     run_id: UUID | None = None,
+    scan_units: list[str] | None = None,
+    *,
+    collect_removal: bool = False,
+    collect_capability: bool = False,
+    collect_pbm: bool = False,
+    pbm_read_hosts: frozenset[str] = frozenset(),
 ) -> dict[str, HostProbeResult]:
     """Probe every executor host in reach, concurrently.
 
@@ -757,6 +824,15 @@ async def probe_all(
     :param on_host_done: Called with each host's result as it comes back, for a
         caller reporting progress.
     :param run_id: The run dispatching the probes, passed to :func:`probe_host`.
+    :param scan_units: The systemd units a scan reads, passed to :func:`probe_host`;
+        ``None`` on the monitored sweep.
+    :param collect_removal: Whether to request the uninstall-readiness removal facts,
+        passed to :func:`probe_host`; ``False`` on every other profile.
+    :param collect_capability: Whether to run the agent capability probe, passed to
+        :func:`probe_host`; ``False`` on a profile that does not gate on elevation.
+    :param collect_pbm: Whether every host collects PBM facts; ``True`` on a scan profile.
+    :param pbm_read_hosts: The hosts a cluster subject named, which read the cluster's PBM
+        state; empty on a scan with no cluster subject.
     :return: One result per executor host, keyed by host.
     """
     grouped = group_by_executor(mapped)
@@ -773,7 +849,17 @@ async def probe_all(
 
     async def guarded(host: str, entries: list[MappedService]) -> HostProbeResult:
         async with semaphore:
-            result = await probe_host(tasks_api, host, entries, run_id=run_id)
+            result = await probe_host(
+                tasks_api,
+                host,
+                entries,
+                run_id=run_id,
+                scan_units=scan_units,
+                collect_removal=collect_removal,
+                collect_capability=collect_capability,
+                collect_pbm=collect_pbm,
+                pbm_read=host in pbm_read_hosts,
+            )
         if on_host_done is not None:
             await on_host_done(result)
         return result

@@ -64,6 +64,7 @@ pip requirements by the dispatcher. It is imported lazily so that a run with
 ``probe_database`` false works on a host without it.
 """
 
+import hashlib
 import json
 import os
 import platform
@@ -78,6 +79,28 @@ from typing import Any
 
 DEFAULT_CONNECT_TIMEOUT_MS = 5000
 
+#: Non-secret mongod config options tracked in ``config_sha256``, as dotted paths.
+#: The hashed projection keeps only these, so a secret-bearing option (a keyFile or
+#: TLS/LDAP path or password) is never read, shipped, or hashed. The install's own
+#: config file writes net/storage/security/replication/processManagement/systemLog;
+#: dbPath, keyFile and the log path are carried as their own member facts instead.
+#: A set literal, not ``frozenset(...)``: the minifier aliases a ``frozenset`` call
+#: used twice, which collides with ``find_unregistered``'s own default.
+CONFIG_ALLOWLIST = {
+    "net.bindIp",
+    "net.port",
+    "net.tls.mode",
+    "storage.engine",
+    "replication.replSetName",
+    "sharding.clusterRole",
+    "security.authorization",
+    "security.clusterAuthMode",
+    "processManagement.fork",
+    "processManagement.pidFilePath",
+    "systemLog.destination",
+    "systemLog.logAppend",
+}
+
 #: Where an install puts mongod's data unless told otherwise: om_bootstrap's
 #: default ``data_path``, and the install form's. Free space is measured here, as
 #: the install's own ``pre_check`` measures it, so the two agree about a host; a
@@ -90,6 +113,99 @@ DEFAULT_DATA_PATH = "/var/lib/mongo"
 MAX_COMMAND_OUTPUT = 8192
 #: Bound on how long any one shell probe may take.
 COMMAND_TIMEOUT_SEC = 15
+#: The unit properties a scan reads. Restricting the read keeps a unit's ExecStart and
+#: Environment, which can carry a connection string, out of the captured output and the
+#: task log. The server's reader (scan_facts.SYSTEMD_PROPERTIES) keeps a subset of these.
+SYSTEMD_SHOW_PROPERTIES = "ActiveState,SubState,UnitFileState,LoadState"
+#: The pbm-agent unit properties the host facts read. A richer set than
+#: SYSTEMD_SHOW_PROPERTIES: it adds the restart count, the main pid, the drop-ins and the
+#: paths of the environment files. ExecStart, Environment and SetCredential are never
+#: asked for here -- they can carry the connection string itself.
+PBM_UNIT_PROPERTIES = (
+    "ActiveState,SubState,UnitFileState,LoadState,NRestarts,MainPID,"
+    "DropInPaths,FragmentPath,EnvironmentFiles"
+)
+#: The PBM agent systemd unit and the package that installs it.
+PBM_AGENT_UNIT = "pbm-agent"
+PBM_PACKAGE = "percona-backup-mongodb"
+#: The pbm-agent unit's D-Bus object, and the directory systemd mounts its credentials in:
+#: a ``-f`` path there names a credential.
+PBM_AGENT_OBJECT = "/org/freedesktop/systemd1/unit/pbm_2dagent_2eservice"
+PBM_CREDENTIALS_DIR = "/run/credentials/pbm-agent.service/"
+#: The environment variable PBM reads the connection string from.
+PBM_URI_ENV = "PBM_MONGODB_URI"
+#: Bound on captured PBM output. A cluster status with many backups is far larger than the
+#: line or two the other probes emit, so it has its own cap (256 KiB) rather than
+#: MAX_COMMAND_OUTPUT.
+PBM_OUTPUT_CAP = 262144
+#: Time budget for one PBM call and for all PBM calls on the host, so the probe stays well
+#: inside the task timeout even when a call hangs.
+PBM_CALL_TIMEOUT_SEC = 15
+PBM_BUDGET_SEC = 60
+#: The status sections read one per call, because ``pbm status`` stops at the first section
+#: that fails and the ``pitr`` section reads the config.
+PBM_STATUS_SECTIONS = ("cluster", "running", "pitr", "backups")
+#: Non-secret ``pbm config`` field paths kept per storage type, dotted under
+#: ``storage.<type>``. Everything not listed is dropped, so a field PBM adds later is
+#: omitted until it is added here rather than shipped unreviewed.
+PBM_CONFIG_KEEP = {
+    "s3": (
+        "region",
+        "endpointUrl",
+        "forcePathStyle",
+        "bucket",
+        "prefix",
+        "maxUploadParts",
+        "storageClass",
+        "insecureSkipTLSVerify",
+        "serverSideEncryption.sseAlgorithm",
+    ),
+    "azure": ("account", "container", "prefix", "endpointUrl"),
+    "gcs": ("bucket", "prefix", "chunkSize"),
+    "filesystem": ("path",),
+    "oci": ("region", "endpointUrl", "bucket", "prefix", "namespace", "compartmentId"),
+}
+#: Non-secret config field paths kept outside the storage block, dotted from the root.
+PBM_CONFIG_KEEP_COMMON = (
+    "pitr.enabled",
+    "pitr.oplogSpanMin",
+    "pitr.compression",
+    "pitr.compressionLevel",
+    "backup.oplogSpanMin",
+    "backup.compression",
+    "backup.compressionLevel",
+    "restore.batchSize",
+    "restore.numInsertionWorkers",
+    "restore.numDownloadWorkers",
+    "lifecycle.enabled",
+    "lifecycle.purgeFailed",
+    "lifecycle.dailyRetention",
+    "lifecycle.weeklyRetention",
+    "lifecycle.monthlyRetention",
+)
+#: Secret ``pbm config`` field paths per storage type, dotted under ``storage.<type>``.
+#: They are reported as ``set``, ``not_set`` or ``not_reported`` and their value is never
+#: read: a release before 2.13.0 omits them (``not_reported``), 2.13.0+ masks them with
+#: ``***`` (``set``). Matched without regard to case against the config's own keys.
+PBM_CONFIG_SECRETS = {
+    "s3": (
+        "credentials.access-key-id",
+        "credentials.secret-access-key",
+        "credentials.session-token",
+        "serverSideEncryption.sseCustomerKey",
+    ),
+    "azure": ("credentials.key",),
+    "gcs": (
+        "credentials.privateKey",
+        "credentials.HMACAccessKey",
+        "credentials.HMACSecret",
+    ),
+    "oci": ("privateKey", "privateKeyPassphrase", "sseCustomerKey"),
+}
+#: The states a secret field is reported in.
+PBM_SECRET_SET = "set"
+PBM_SECRET_NOT_SET = "not_set"
+PBM_SECRET_NOT_REPORTED = "not_reported"
 STATUS_OK = "ok"
 STATUS_FAILED = "failed"
 #: The ``sharding.clusterRole`` values :func:`parse_cluster_role` reports.
@@ -340,6 +456,95 @@ def parse_cluster_role(argv, config_path):
             return value
         return None
     return None
+
+
+def parse_keyfile_path(config_path):
+    """Read the keyFile path a mongod runs under, without a login.
+
+    Reads ``security.keyFile`` from the configuration file, the same credential-free
+    source :func:`parse_cluster_role` reads for the cluster role; only the path is
+    taken, never the keyFile's secret contents. A quoted value is read without its
+    quotes.
+
+    :param config_path: The configuration file the process was started with.
+    :return: The keyFile path, or ``None`` when the file names none.
+    """
+    if not config_path:
+        return None
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line.startswith("keyFile"):
+                    continue
+                remainder = line[len("keyFile") :].lstrip()
+                if remainder.startswith(":"):
+                    return remainder[1:].split("#")[0].strip().strip("\"'") or None
+    except OSError:
+        return None
+    return None
+
+
+def parse_config_options(config_path):
+    """Return the allowlisted mongod config options as a flat dotted map.
+
+    Reads the configuration file line by line, tracking block nesting by indentation,
+    and keeps only the options named in :data:`CONFIG_ALLOWLIST`; a secret-bearing
+    option is never retained, so nothing secret is hashed or shipped. A quoted value
+    keeps its text without the quotes, and an inline ``#`` comment is dropped.
+
+    :param config_path: The configuration file the process was started with.
+    :return: The allowlisted options, keyed by dotted path.
+    """
+    if not config_path:
+        return {}
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return {}
+    options = {}
+    stack = []
+    for raw_line in lines:
+        line = raw_line.rstrip("\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        key, _, remainder = stripped.partition(":")
+        key = key.strip().strip("\"'")
+        value = remainder.strip()
+        if not value:
+            stack.append((indent, key))
+            continue
+        parents = []
+        for _, parent_key in stack:
+            parents.append(parent_key)
+        parents.append(key)
+        dotted = ".".join(parents)
+        if dotted in CONFIG_ALLOWLIST:
+            options[dotted] = value.split(" #")[0].strip().strip("\"'")
+    return options
+
+
+def config_sha256(options):
+    """Hash the allowlisted config projection canonically, or ``None`` when empty.
+
+    Matches ``app.extensions.apps.shared.om.classification.config_sha256``: the hex
+    SHA-256 of the projection's canonical JSON, so the scan and the payload agree on a
+    config's digest. Returns ``None`` when no allowlisted option was read, so an
+    unreadable config yields no fact rather than the digest of an empty projection.
+
+    :param options: The allowlisted options from :func:`parse_config_options`.
+    :return: The hex digest, or ``None`` when ``options`` is empty.
+    """
+    if not options:
+        return None
+    canonical = json.dumps(options, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 
 
 def collect_server_processes():
@@ -742,6 +947,27 @@ def probe(target, config, host_facts, processes=(), versions=None):
         record["database"] = None
         return record
 
+    config_path = process.get("config_path") if process else None
+    options = parse_config_options(config_path)
+    config_facts = {
+        "config_file": config_path,
+        "config_sha256": config_sha256(options),
+        "tls_mode": options.get("net.tls.mode"),
+        "keyfile_path": parse_keyfile_path(config_path),
+    }
+    # An uninstall-readiness scan reads the marker (the proof this is PMM's own) and
+    # the sizes of everything a teardown would remove, from this member's own paths.
+    if config.get("collect_removal"):
+        record["marker_run_id"] = read_marker()
+        record["removal_sizes"] = removal_sizes(
+            {
+                "data": options.get("storage.dbPath") or DEFAULT_DATA_PATH,
+                "config": config_path,
+                "keyfile": config_facts["keyfile_path"],
+                "log": options.get("systemLog.path"),
+                "marker": OM_MARKER_PATH,
+            }
+        )
     try:
         record["database"] = collect_database_facts(
             target,
@@ -759,6 +985,14 @@ def probe(target, config, host_facts, processes=(), versions=None):
         record["error_type"] = error_type
         record["error_code"] = None
         record["database"] = None
+
+    present = {key: value for key, value in config_facts.items() if value}
+    if present:
+        database = record.get("database")
+        if not isinstance(database, dict):
+            database = {}
+            record["database"] = database
+        database.update(present)
     return record
 
 
@@ -940,6 +1174,747 @@ def _free_bytes(path):
         return None
 
 
+#: Path of the on-host install marker ``om_bootstrap`` writes before the package
+#: manager runs (``install_package`` in SEP ``strategies/packages.py``), root-owned and
+#: surviving a successful install. It holds the install run id as plaintext. Uninstall
+#: reads it back to prove a deployment is PMM's own; an absent or empty marker is
+#: reported, not an error.
+OM_MARKER_PATH = "/etc/mongod.om-bootstrap"
+
+#: The PSMDB package family a PMM MongoDB install owns: the ``percona-server-mongodb``
+#: metapackage and its ``-`` dependencies, plus mongosh and the telemetry agent. PBM is
+#: not installed by this flow. The accepted-state ``Install.Packages`` record is the
+#: authority; this on-host set is the cross-check for what a teardown would remove.
+OWNED_PACKAGE_META = "percona-server-mongodb"
+OWNED_PACKAGES = ("percona-mongodb-mongosh", "percona-telemetry-agent")
+
+
+def read_marker(path=OM_MARKER_PATH):
+    """Return the install run id the on-host marker records, or ``None``.
+
+    The marker is the proof a deployment is PMM's own to remove, written as the run id
+    in plaintext. Missing or empty, the answer is ``None``: uninstall readiness treats
+    an absent marker as its own refusal, so the probe reports the absence rather than
+    failing the scan.
+
+    :param path: The marker file path.
+    :return: The run id the marker carries, or ``None``.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            run_id = handle.read().strip()
+    except OSError:
+        return None
+    return run_id or None
+
+
+def collect_owned_packages():
+    """Return the installed packages a PMM MongoDB install owns on this host.
+
+    Queries the host package manager for the PSMDB package family -- the
+    ``percona-server-mongodb`` metapackage and its dependencies, mongosh and the
+    telemetry agent. Best-effort: a host with no supported package manager, or a query
+    that fails, yields an empty list rather than aborting the record.
+
+    :return: The sorted names of owned packages installed on the host.
+    """
+    candidates = set(_query_packages(OWNED_PACKAGE_META + "*"))
+    for name in OWNED_PACKAGES:
+        candidates.update(_query_packages(name))
+    return sorted(name for name in candidates if _owns_package(name))
+
+
+def collect_capability_report(script):
+    """Run the agent capability probe the dispatcher built and return its report.
+
+    The dispatcher builds the POSIX shell script on the server, where the capability
+    rules live, and ships it in the config; this host runs it in the same executor
+    context the teardown steps will run in, so the measured elevation is the one those
+    steps actually get. Best-effort, like every other host probe: a run that fails
+    yields ``None`` and the consumer reads elevation as unmeasured.
+
+    :param script: The capability script the config carried, or ``None`` when the scan
+        requested no capability probe.
+    :return: The script's stdout, or ``None`` when no script ran or the run failed.
+    """
+    if not script:
+        return None
+    return run_command(["sh", "-c", script])
+
+
+def _owns_package(name):
+    """Return whether ``name`` is a package a PMM MongoDB install owns.
+
+    :param name: The installed package name to classify.
+    :return: Whether an uninstall would own and remove it.
+    """
+    return (
+        name == OWNED_PACKAGE_META
+        or name.startswith(OWNED_PACKAGE_META + "-")
+        or name in OWNED_PACKAGES
+    )
+
+
+def _query_packages(pattern):
+    """Return the installed package names matching ``pattern``, or an empty list.
+
+    :param pattern: The package-name glob the host package manager understands.
+    :return: The matching installed package names.
+    """
+    if shutil.which("dpkg-query"):
+        output = run_command(["dpkg-query", "-W", "-f", "${Package}\\n", pattern])
+    elif shutil.which("rpm"):
+        output = run_command(["rpm", "-qa", pattern])
+    else:
+        return []
+    if not output:
+        return []
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _path_size(path):
+    """Return the total byte size at ``path``, recursing a directory, or ``None``.
+
+    :param path: The filesystem path to measure.
+    :return: The byte size, or ``None`` when the path is absent or cannot be read.
+    """
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        if not os.path.isdir(path):
+            return None
+    except OSError:
+        return None
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
+
+
+def removal_sizes(paths):
+    """Return a label to byte-size mapping for each removal path that exists.
+
+    Informational only: the sizes a report shows an operator before a destructive
+    uninstall. A path that is absent or unreadable is omitted rather than reported as
+    zero, so "not there" and "empty" stay distinguishable.
+
+    :param paths: A label to path mapping of the files and directories removal covers.
+    :return: A label to byte-size mapping for the paths present on the host.
+    """
+    sizes = {}
+    for label, path in paths.items():
+        if not path:
+            continue
+        size = _path_size(path)
+        if size is not None:
+            sizes[label] = size
+    return sizes
+
+
+def _systemd_show(unit, properties):
+    """Return ``systemctl show`` output for ``unit`` parsed into a ``key: value`` dict.
+
+    ``LoadState`` is always requested: for a unit it cannot find, ``systemctl show``
+    exits 0 and prints a default for every property, which only ``LoadState=not-found``
+    tells apart from a real unit.
+
+    :param unit: The systemd unit to query.
+    :param properties: The comma-separated property list to request with ``-p``.
+    :return: The requested properties and ``LoadState`` as a mapping, empty when the
+        unit is not found or the query fails.
+    """
+    requested = properties.split(",")
+    if "LoadState" not in requested:
+        requested.append("LoadState")
+    output = run_command(["systemctl", "show", "-p", ",".join(requested), unit])
+    if not output:
+        return {}
+    parsed = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            parsed[key] = value
+    if parsed.get("LoadState") == "not-found":
+        return {}
+    return parsed
+
+
+def _systemd_version():
+    """Return the host's systemd major version as an integer, or ``None``.
+
+    :return: The version from the first line of ``systemctl --version``, e.g. ``249``.
+    """
+    output = run_command(["systemctl", "--version"])
+    if not output:
+        return None
+    for token in output.splitlines()[0].split():
+        if token.isdigit():
+            return int(token)
+    return None
+
+
+def _pbm_package_version():
+    """Return the installed ``percona-backup-mongodb`` package version, or ``None``.
+
+    A Debian package counts as installed only in dpkg's ``installed`` state: one removed
+    with its configuration files kept still has a version in dpkg's database.
+
+    :return: The version string the host package manager reports, or ``None`` when the
+        package is not installed or no supported package manager is present.
+    """
+    if shutil.which("dpkg-query"):
+        output = run_command(
+            ["dpkg-query", "-W", "-f", "${Status}|${Version}", PBM_PACKAGE]
+        )
+        status, _, version = (output or "").partition("|")
+        if status.split()[-1:] != ["installed"]:
+            return None
+        return version or None
+    if shutil.which("rpm"):
+        return run_command(["rpm", "-q", "--qf", "%{VERSION}", PBM_PACKAGE])
+    return None
+
+
+def _pbm_cli_version():
+    """Return the ``pbm`` CLI version string, or ``None``.
+
+    Reads ``pbm version`` rather than the package so a tarball install still reports one.
+    The command needs no connection: PBM skips its connection pre-run for ``version``.
+
+    :return: The ``Version`` field of ``pbm version -o json``, or ``None``.
+    """
+    output = run_command(["pbm", "version", "-o", "json"])
+    if not output:
+        return None
+    try:
+        return json.loads(output).get("Version")
+    except ValueError:
+        return output.splitlines()[0].strip() or None
+
+
+def _uri_user(uri):
+    """Return the user name from a MongoDB connection string, or ``None``.
+
+    The password is never kept: only the part before the first ``:`` of the userinfo is
+    read.
+
+    :param uri: The connection string.
+    :return: The user name, or ``None`` when the string carries no userinfo.
+    """
+    remainder = uri.partition("://")[2] or uri
+    userinfo, sep, _ = remainder.rpartition("@")
+    if not sep:
+        return None
+    return userinfo.split(":", 1)[0] or None
+
+
+def _uri_names_database(uri):
+    """Return whether a MongoDB connection string names a database in its path.
+
+    :param uri: The connection string.
+    :return: Whether a non-empty path follows the host list, e.g. ``/admin``.
+    """
+    after_userinfo = uri.partition("://")[2].rpartition("@")[2]
+    # Everything from the first ``/`` after the host list up to the query: a database
+    # name, or empty when the path is just ``/`` or absent.
+    path = after_userinfo.partition("/")[2].split("?", 1)[0]
+    return bool(path.strip("/"))
+
+
+def _read_proc_bytes(pid, name):
+    """Return the bytes of a ``/proc/<pid>/<name>`` pseudo-file, or ``None``.
+
+    :param pid: The process id.
+    :param name: The pseudo-file under the process directory, e.g. ``cmdline``.
+    :return: The file's bytes, ``None`` when it cannot be read; the ``PermissionError``
+        is re-raised so the caller can report a privilege failure.
+    """
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as handle:
+            return handle.read(PBM_OUTPUT_CAP)
+    except PermissionError:
+        raise
+    except OSError:
+        return None
+
+
+def _env_file_sets_uri(env_files):
+    """Return whether any of the unit's environment files set the connection string.
+
+    A boolean only: the line's value is never read. A commented line does not count.
+
+    :param env_files: The paths from the unit's ``EnvironmentFiles``, each possibly
+        suffixed with systemd's ``(ignore_errors=...)`` annotation.
+    :return: Whether an uncommented ``PBM_MONGODB_URI=`` line is present in any file.
+    """
+    prefix = PBM_URI_ENV + "="
+    for raw in env_files:
+        path = raw.split(" ", 1)[0]
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.read(PBM_OUTPUT_CAP).splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith(prefix) or stripped.startswith("export " + prefix):
+                return True
+    return False
+
+
+def _config_path_from_execstart(execstart):
+    """Return the ``-f`` / ``--config`` path in a systemd ``ExecStart`` value, or ``None``.
+
+    Parsed locally and never recorded: ``ExecStart`` can carry the connection string.
+
+    :param execstart: The unit's ``ExecStart`` property value.
+    :return: The config file path, or ``None`` when the command names none.
+    """
+    tokens = execstart.split()
+    for index, token in enumerate(tokens):
+        for flag in ("-f", "--config"):
+            if token == flag and index + 1 < len(tokens):
+                return tokens[index + 1]
+            if token.startswith(flag + "="):
+                return token.split("=", 1)[1]
+    return None
+
+
+def _uri_from_config_file(path, pid):
+    """Return the ``mongodb-uri`` in a PBM config file, read through the agent's root.
+
+    Reads only the top-level ``mongodb-uri`` field; no other field is touched.
+
+    :param path: The config file path, as the agent's command line gives it.
+    :param pid: The agent's process id, whose mount namespace and cwd resolve the path,
+        or ``None`` to read the path as given.
+    :return: A ``(uri, reason)`` pair: the connection string and ``None`` on success, or
+        ``None`` and a reason (``bad_connection_file``) when the file cannot be parsed.
+    """
+    read_path = path
+    if pid is not None:
+        base = f"/proc/{pid}/root"
+        read_path = base + (path if path.startswith("/") else f"/proc/{pid}/cwd/{path}")
+    try:
+        with open(read_path, encoding="utf-8") as handle:
+            text = handle.read(PBM_OUTPUT_CAP)
+    except PermissionError:
+        raise
+    except OSError:
+        return None, "bad_connection_file"
+    try:
+        import yaml  # noqa: PLC0415 - optional yaml driver, lazy so a host without it still scans
+    except ImportError:
+        return None, "bad_connection_file"
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None, "bad_connection_file"
+    if not isinstance(document, dict):
+        return None, "bad_connection_file"
+    uri = document.get("mongodb-uri")
+    if not isinstance(uri, str) or not uri:
+        return None, "no_connection_string"
+    return uri, None
+
+
+def _connection_file_facts(path, pid):
+    """Return the owner and octal mode of the connection file, through the agent's root.
+
+    The path's value is reported (sensitive), never the file contents.
+
+    :param path: The connection file path from the agent's command line.
+    :param pid: The agent's process id, or ``None`` to stat the path as given.
+    :return: An ``(owner, mode)`` pair; each element is ``None`` when it cannot be read.
+    """
+    stat_path = path
+    if pid is not None and path.startswith("/"):
+        stat_path = f"/proc/{pid}/root{path}"
+    try:
+        info = os.stat(stat_path)
+    except OSError:
+        return None, None
+    try:
+        import pwd  # noqa: PLC0415 - stdlib, present on the Linux executor hosts only
+
+        owner = pwd.getpwuid(info.st_uid).pw_name
+    except (ImportError, KeyError):
+        owner = str(info.st_uid)
+    return owner, oct(info.st_mode & 0o777)[2:]
+
+
+def _resolve_pbm_connection(unit):
+    """Resolve the connection string the running PBM agent uses, without recording it.
+
+    Follows PBM's own precedence (flag over environment over file) by reading what the
+    agent process actually holds, so the scan does not re-implement it. The string stays
+    in the returned local; it never enters the facts, a log line or an argument list.
+
+    :param unit: The pbm-agent unit properties from :func:`_systemd_show`.
+    :return: A ``(uri, facts)`` pair. ``uri`` is the resolved connection string or
+        ``None``; ``facts`` carries ``uri_source``, ``uri_path``, ``uri_owner``,
+        ``uri_mode``, ``uri_on_command_line``, ``uri_user``, ``uri_names_database`` and
+        ``read_reason`` for the record.
+    """
+    facts: dict[str, Any] = {
+        "uri_source": None,
+        "uri_path": None,
+        "uri_owner": None,
+        "uri_mode": None,
+        "uri_on_command_line": False,
+        "uri_user": None,
+        "uri_names_database": None,
+        "read_reason": None,
+    }
+    main_pid = unit.get("MainPID")
+    pid = int(main_pid) if main_pid and main_pid.isdigit() else 0
+    running = pid > 0
+
+    def record_uri(uri, source, path=None):
+        facts["uri_source"] = source
+        facts["uri_user"] = _uri_user(uri)
+        facts["uri_names_database"] = _uri_names_database(uri)
+        if path is not None:
+            facts["uri_path"] = path
+        return uri, facts
+
+    try:
+        if not running:
+            execstart = _systemd_show(PBM_AGENT_UNIT, "ExecStart").get("ExecStart", "")
+            path = _config_path_from_execstart(execstart)
+            form = _uri_source_form(path) if path else None
+            encrypted = form == "credential_encrypted"
+            facts["read_reason"] = (
+                "encrypted_while_stopped" if encrypted else "agent_not_running"
+            )
+            if path and not encrypted:
+                facts["uri_path"] = path
+                uri, reason = _uri_from_config_file(path, None)
+                if uri:
+                    facts["uri_source"] = form
+                    facts["uri_user"] = _uri_user(uri)
+                    facts["uri_names_database"] = _uri_names_database(uri)
+            return None, facts
+
+        cmdline = _read_proc_bytes(pid, "cmdline")
+        if cmdline and b"--mongodb-uri" in cmdline:
+            facts["uri_on_command_line"] = True
+            facts["read_reason"] = "uri_on_command_line"
+            return None, facts
+
+        environ = _read_proc_bytes(pid, "environ")
+        if environ:
+            for entry in environ.split(b"\0"):
+                name, sep, value = entry.partition(b"=")
+                if sep and name.decode("utf-8", "replace") == PBM_URI_ENV and value:
+                    return record_uri(value.decode("utf-8", "replace"), "env")
+
+        path = _config_path_from_execstart(
+            _systemd_show(PBM_AGENT_UNIT, "ExecStart").get("ExecStart", "")
+        )
+        if not path:
+            facts["read_reason"] = "no_connection_string"
+            return None, facts
+        facts["uri_path"] = path
+        facts["uri_owner"], facts["uri_mode"] = _connection_file_facts(path, pid)
+        uri, reason = _uri_from_config_file(path, pid)
+        if reason:
+            facts["read_reason"] = reason
+            return None, facts
+        return record_uri(uri, _uri_source_form(path))
+    except PermissionError:
+        return None, {
+            "uri_source": None,
+            "uri_path": None,
+            "uri_owner": None,
+            "uri_mode": None,
+            "uri_on_command_line": facts["uri_on_command_line"],
+            "uri_user": None,
+            "uri_names_database": None,
+            "read_reason": "no_privilege",
+        }
+
+
+def _uri_source_form(path):
+    """Return the form of the agent's connection file, from where its path points.
+
+    A path in the unit's credentials directory is a systemd credential, and the unit's
+    ``LoadCredentialEncrypted=`` or ``LoadCredential=`` naming it decides which form.
+
+    :param path: The resolved connection file path.
+    :return: ``credential_encrypted``, ``credential`` or ``file``, or ``None`` for a
+        credential neither property loads.
+    """
+    if not path.startswith(PBM_CREDENTIALS_DIR):
+        return "file"
+    name = path[len(PBM_CREDENTIALS_DIR):]
+    if name in _unit_credential_names("LoadCredentialEncrypted"):
+        return "credential_encrypted"
+    if name in _unit_credential_names("LoadCredential"):
+        return "credential"
+    return None
+
+
+def _unit_credential_names(prop):
+    """Return the credential names one ``LoadCredential*`` property of pbm-agent loads.
+
+    Read over D-Bus: ``systemctl show`` prints these properties as ``[unprintable]``,
+    set or not. Only each credential's name is kept, never its source path.
+
+    :param prop: ``LoadCredential`` or ``LoadCredentialEncrypted``.
+    :return: The names, empty when the property loads none or the read fails.
+    """
+    output = run_command(
+        [
+            "busctl",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            PBM_AGENT_OBJECT,
+            "org.freedesktop.systemd1.Service",
+            prop,
+        ]
+    )
+    try:
+        entries = json.loads(output or "{}").get("data") or []
+        return {
+            entry[0]
+            for entry in entries
+            if isinstance(entry, list) and entry and isinstance(entry[0], str)
+        }
+    except (ValueError, AttributeError, TypeError):
+        return set()
+
+
+def collect_pbm_host_facts():
+    """Return the host's PBM facts and the agent's connection string.
+
+    Credential-free in the record: the package and CLI versions, the unit state, and the
+    connection source as a form, path, owner and mode -- never the string's value. The
+    resolved string is returned separately for the cluster read (E2c) and is kept out of
+    the record, logs and arguments.
+
+    :return: A ``(facts, uri)`` pair. ``facts`` is the ``pbm_host`` record; ``uri`` is the
+        resolved connection string, or ``None`` when none was resolved.
+    """
+    unit = _systemd_show(PBM_AGENT_UNIT, PBM_UNIT_PROPERTIES)
+    package_version = _pbm_package_version()
+    installed = bool(package_version) or bool(unit)
+    env_files = [unit["EnvironmentFiles"]] if unit.get("EnvironmentFiles") else []
+    uri, connection = _resolve_pbm_connection(unit)
+    facts: dict[str, Any] = {
+        "installed": installed,
+        "package_version": package_version,
+        "cli_version": _pbm_cli_version() if installed else None,
+        "systemd_version": _systemd_version(),
+        "unit_active": unit.get("ActiveState"),
+        "unit_sub_state": unit.get("SubState"),
+        "unit_file_state": unit.get("UnitFileState"),
+        "unit_restarts": int(unit["NRestarts"])
+        if unit.get("NRestarts", "").isdigit()
+        else None,
+        "unit_dropins": unit.get("DropInPaths") or None,
+        "env_file_sets_uri": _env_file_sets_uri(env_files),
+    }
+    facts.update(connection)
+    return facts, uri
+
+
+def _redact_pbm(text, uri):
+    """Return ``text`` with every form of the connection string replaced by a marker.
+
+    Redacts the exact string, its password, its user-and-password pair and any
+    ``mongodb://`` or ``mongodb+srv://`` URI, so a stream or exception message that echoes
+    the connection cannot carry it out.
+
+    :param text: The captured stream or exception text.
+    :param uri: The connection string the read used, or ``None``.
+    :return: The text with each occurrence replaced by ``<redacted>``.
+    """
+    if not text:
+        return text
+    if uri:
+        text = text.replace(uri, "<redacted>")
+        remainder = uri.partition("://")[2]
+        userinfo = remainder.rpartition("@")[0]
+        if userinfo:
+            text = text.replace(userinfo, "<redacted>")
+            password = userinfo.partition(":")[2]
+            if password:
+                text = text.replace(password, "<redacted>")
+    return re.sub(r"mongodb(?:\+srv)?://\S+", "<redacted>", text)
+
+
+def run_pbm(args, uri, deadline):
+    """Run a ``pbm`` command with the connection string in its environment only.
+
+    The string is passed through ``PBM_MONGODB_URI`` and never as an argument. Both
+    streams and any exception text are redacted and capped before returning, so the
+    connection cannot leave on the result.
+
+    :param args: The ``pbm`` arguments after the program name, e.g.
+        ``["status", "-o", "json"]``.
+    :param uri: The connection string, held only for the length of the call.
+    :param deadline: The monotonic time by which all PBM calls on this host must finish;
+        a call started past it is reported as a timeout.
+    :return: A ``{"stdout", "stderr", "exit", "truncated"}`` mapping. ``exit`` is ``None``
+        on a timeout.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {"stdout": "", "stderr": "timeout", "exit": None, "truncated": False}
+    env = {"PBM_MONGODB_URI": uri, "PATH": os.environ.get("PATH", "")}
+    try:
+        completed = subprocess.run(  # nosec B603 - args are literal; the URI is in env, not argv
+            ["pbm", *args],
+            capture_output=True,
+            text=True,
+            timeout=min(PBM_CALL_TIMEOUT_SEC, remaining),
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"stdout": "", "stderr": "timeout", "exit": None, "truncated": False}
+    except OSError as err:
+        return {
+            "stdout": "",
+            "stderr": _redact_pbm(str(err), uri),
+            "exit": None,
+            "truncated": False,
+        }
+    stdout = _redact_pbm(completed.stdout, uri)
+    stderr = _redact_pbm(completed.stderr, uri)
+    truncated = len(stdout) > PBM_OUTPUT_CAP
+    if truncated:
+        stdout = ""
+    return {
+        "stdout": stdout,
+        "stderr": stderr[:PBM_OUTPUT_CAP],
+        "exit": completed.returncode,
+        "truncated": truncated,
+    }
+
+
+def _dig(mapping, path):
+    """Return the value at a dotted ``path`` in nested mappings, or ``None``.
+
+    The leaf lookup is case-insensitive, so a config key's casing does not hide it.
+
+    :param mapping: The mapping to walk.
+    :param path: The dotted path, e.g. ``credentials.access-key-id``.
+    :return: The value, or ``None`` when any step is missing.
+    """
+    current = mapping
+    for key in path.split("."):
+        if not isinstance(current, dict):
+            return None
+        if key in current:
+            current = current[key]
+            continue
+        lowered = {existing.lower(): existing for existing in current}
+        match = lowered.get(key.lower())
+        if match is None:
+            return None
+        current = current[match]
+    return current
+
+
+def _secret_state(block, path):
+    """Return whether a secret config field is set, not set or not reported.
+
+    :param block: The storage-type config block.
+    :param path: The dotted secret path, e.g. ``credentials.access-key-id``.
+    :return: ``not_reported`` when the parent block is absent (a release before 2.13.0),
+        ``not_set`` when the key is absent or empty, ``set`` otherwise.
+    """
+    parent_path, _, leaf = path.rpartition(".")
+    parent = _dig(block, parent_path) if parent_path else block
+    if not isinstance(parent, dict):
+        return PBM_SECRET_NOT_REPORTED
+    lowered = {existing.lower(): existing for existing in parent}
+    match = lowered.get(leaf.lower())
+    if match is None:
+        return PBM_SECRET_NOT_SET
+    value = parent[match]
+    return PBM_SECRET_NOT_SET if value in (None, "") else PBM_SECRET_SET
+
+
+def reduce_pbm_config(config):
+    """Reduce a raw ``pbm config`` document to the non-secret fields a scan keeps.
+
+    Everything not on the per-storage-type allowlist is dropped; secret fields are
+    reported as ``set``, ``not_set`` or ``not_reported`` and never read; user info is
+    stripped from every URL kept. The same list is applied again on the server.
+
+    :param config: The parsed ``pbm config -o json`` document.
+    :return: The reduced config, or ``None`` when the input is not a mapping.
+    """
+    if not isinstance(config, dict):
+        return None
+    reduced: dict[str, Any] = {}
+    storage = config.get("storage")
+    if isinstance(storage, dict):
+        storage_type = storage.get("type")
+        kept: dict[str, Any] = {}
+        secrets: dict[str, str] = {}
+        block = storage.get(storage_type) if isinstance(storage_type, str) else None
+        if isinstance(block, dict):
+            for field in PBM_CONFIG_KEEP.get(storage_type, ()):
+                value = _dig(block, field)
+                if value is None:
+                    continue
+                if isinstance(value, str) and "://" in value:
+                    value = redact_userinfo(value)
+                kept[field] = value
+            for field in PBM_CONFIG_SECRETS.get(storage_type, ()):
+                secrets[field] = _secret_state(block, field)
+        reduced["storage"] = {"type": storage_type, "fields": kept, "secrets": secrets}
+    for field in PBM_CONFIG_KEEP_COMMON:
+        value = _dig(config, field)
+        if value is not None:
+            reduced[field] = value
+    return reduced
+
+
+def collect_pbm_cluster(uri):
+    """Return the cluster's PBM state, read with the connection string in the environment.
+
+    Reads the status one section per call and the config, within a time budget, and
+    reduces the config on the host. The record carries no connection string: every stream
+    is redacted before it returns.
+
+    :param uri: The resolved connection string for this cluster's reader.
+    :return: A ``pbm_cluster`` mapping of the CLI version, each section's result and the
+        reduced config.
+    """
+    deadline = time.monotonic() + PBM_BUDGET_SEC
+    # A loop, not a comprehension: the minifier hoists literals and reuses their names as
+    # comprehension iteration variables, which collides on some builds (see
+    # :func:`find_unregistered`).
+    sections = {}
+    for section in PBM_STATUS_SECTIONS:
+        sections[section] = run_pbm(
+            ["status", "-o", "json", "--sections=" + section], uri, deadline
+        )
+    config_read = run_pbm(["config", "-o", "json"], uri, deadline)
+    reduced = None
+    if config_read["exit"] == 0 and config_read["stdout"]:
+        try:
+            reduced = reduce_pbm_config(json.loads(config_read["stdout"]))
+        except ValueError:
+            reduced = None
+    return {
+        "cli_version": _pbm_cli_version(),
+        "sections": sections,
+        "config": reduced,
+        "config_error": None if reduced is not None else config_read["stderr"] or "bad_output",
+    }
+
+
 def main():
     """Print one JSON object for the host, then one per configured target.
 
@@ -977,7 +1952,7 @@ def main():
 
     # ``service: null`` is what marks this the host's own record. The consumer keys
     # service records by name, so a record with no name cannot be mistaken for one.
-    host_record = {
+    host_record: dict[str, Any] = {
         "service": None,
         "collected_at": int(time.time()),
         "status": STATUS_OK,
@@ -1005,6 +1980,40 @@ def main():
     host_record["unregistered_mongods"] = find_unregistered(
         processes, targets, matched_process_pids(processes, targets)
     )
+
+    # A scan request also carries the systemd units it reads; the monitored sweep sends
+    # no scan_units, so this is skipped and its record unchanged. Only the properties the
+    # server reads are requested, so a unit's ExecStart or Environment never reaches the
+    # record or the log.
+    scan_units = config.get("scan_units")
+    if scan_units:
+        systemd_units = {}
+        for unit in scan_units:
+            output = run_command(["systemctl", "show", "-p", SYSTEMD_SHOW_PROPERTIES, unit])
+            if output is not None:
+                systemd_units[unit] = output
+        host_record["systemd_units"] = systemd_units
+
+    # An uninstall-readiness scan reports what a teardown would own and remove: the
+    # owned packages here, the marker and sizes per member below.
+    if config.get("collect_removal"):
+        host_record["owned_packages"] = collect_owned_packages()
+
+    # The agent capability probe is a host property an import, managed or uninstall scan
+    # all read, so it runs whenever the config carried the script, not only on removal.
+    if config.get("capability_probe"):
+        host_record["capability_report"] = collect_capability_report(
+            config.get("capability_probe")
+        )
+
+    # PBM host facts on every scan profile that asks for them, credential-free. The
+    # resolved connection string stays in this local; only a scan whose config names this
+    # host the cluster reader uses it, and it never enters the record.
+    if config.get("collect_pbm"):
+        host_record["pbm_host"], pbm_uri = collect_pbm_host_facts()
+        if config.get("pbm_read") and pbm_uri:
+            host_record["pbm_cluster"] = collect_pbm_cluster(pbm_uri)
+
     print(json.dumps(host_record, default=str), flush=True)
 
     for target in targets:
