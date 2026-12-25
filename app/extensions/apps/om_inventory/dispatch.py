@@ -41,15 +41,30 @@ from time import monotonic
 from typing import Any, TypeVar
 from uuid import UUID
 
-from app.core.exceptions import HTTPConflictException, HTTPServiceUnavailableException
-from app.core.requests import RemoteAPI
+from app.core.exceptions import (
+    HTTPConflictException,
+    HTTPGoneException,
+    HTTPServiceUnavailableException,
+)
+from app.core.requests import as_json_object, RemoteAPI
 from app.core.utils.strings import shorten_text
 from app.extensions.apps.framework.spec import RUN_PYTHON_TASK
 from app.extensions.apps.om_inventory import payload as payload_pkg
 from app.extensions.apps.om_inventory.config import om_inventory_settings
 from app.extensions.apps.om_inventory.mapping import MappedService
-from app.extensions.apps.om_inventory.models import ScanFailure
-from app.extensions.apps.shared.om.capability import build_capability_script
+from app.extensions.apps.om_inventory.models import (
+    PermissionDropResult,
+    PermissionDropStatus,
+    ScanFailure,
+)
+from app.extensions.apps.shared.om.capability import (
+    build_capability_script,
+    DROP_EXIT_KEY,
+    DROP_OUTPUT_KEY,
+    parse_capability_report,
+    PERMISSIONS_REPORT_KEY,
+    permissions_summary,
+)
 from app.extensions.apps.shared.om.task_failure import (
     describe_task_failure,
     failed_step,
@@ -61,12 +76,19 @@ from app.tasks.models import TaskHistoryStatusEnum, TaskLogType
 
 logger = logging.getLogger(__name__)
 
-#: The Nomad task inside the ``run-python`` job whose stdout carries the payload's
-#: output. The job also runs prestart and poststop steps; their output is read for
-#: a failure's reason, but only this step's stdout is parsed as records.
+#: The Nomad task whose stdout carries a dispatched script's output, in the
+#: ``run-python`` and ``exec-artifact`` jobs alike. The jobs also run prestart and
+#: poststop steps; their output is read for a failure's reason, but only this step's
+#: stdout is parsed.
 STDOUT_STEP = NomadStep.RUN_SCRIPT
-#: The payload's records: the one stream read whole, since they are parsed from it.
+#: The stream a script's records or report are parsed from: the one stream read whole.
 RECORDS_STREAM = (STDOUT_STEP, TaskLogType.STDOUT)
+#: The task history statuses of a run that has not ended.
+IN_FLIGHT_STATUSES = frozenset(
+    {TaskHistoryStatusEnum.PENDING.value, TaskHistoryStatusEnum.RUNNING.value}
+)
+#: How long one read of a drop step's output may take, well under the 10 s PMM gives a request.
+DROP_READ_TIMEOUT_S = 5
 #: The prestart step that builds the payload's venv and installs its requirement.
 #: When it fails the payload never starts, so its own output is the only account
 #: of why.
@@ -478,10 +500,7 @@ async def _wait_for_terminal(
         if not isinstance(history, dict):
             continue
         status = history["status"]
-        if status not in (
-            TaskHistoryStatusEnum.PENDING.value,
-            TaskHistoryStatusEnum.RUNNING.value,
-        ):
+        if status not in IN_FLIGHT_STATUSES:
             return status, history.get("failure_reason")
     raise ScanTimeoutError(task_history_id, status, om_inventory_settings.TASK_TIMEOUT)
 
@@ -509,10 +528,7 @@ async def _release(tasks_api: RemoteAPI, task_history_id: int) -> str | None:
         # the log stream of a run that already finished is a failure of collection,
         # not of the run. Stopping a terminal item answers 400, and reporting that as
         # "could not be released" would raise an alarm about a queue that is clean.
-        if isinstance(history, dict) and history["status"] not in (
-            TaskHistoryStatusEnum.PENDING.value,
-            TaskHistoryStatusEnum.RUNNING.value,
-        ):
+        if isinstance(history, dict) and history["status"] not in IN_FLIGHT_STATUSES:
             return None
     except Exception:
         # Unreadable status is not a reason to skip the stop: the whole point is to
@@ -868,3 +884,112 @@ async def probe_all(
         *(guarded(host, entries) for host, entries in grouped.items())
     )
     return {result.executor_host: result for result in results}
+
+
+async def read_permission_drop(
+    tasks_api: RemoteAPI, task_history_id: int, executor_host: str | None
+) -> PermissionDropResult:
+    """Read a drop step's report and the host's permissions it printed after the drop.
+
+    The output comes through the tasks API's log stream, which serves a running
+    history straight from its executor, so a drop that finished on the host reads as
+    such before the tasks queue marks its history finished. Nothing is recorded here.
+
+    :param tasks_api: The tasks API client, already authenticated.
+    :param task_history_id: The drop step's task history id.
+    :param executor_host: The host's executor, which the step must have run on.
+    :return: The drop's status, with the host's new ``agent.permissions`` value when
+        the helper dropped the grants.
+    :raises HTTPNotFoundException: When the tasks API holds no such history.
+    :raises HTTPBadGatewayException: When the tasks API answers with something that
+        is not a history.
+    :raises HTTPConflictException: When the step did not run on this host.
+    """
+    history = as_json_object(await tasks_api.get(f"/history/{task_history_id}"))
+    request = history.get("execution_request") or {}
+    if executor_host is None or request.get("target") != executor_host:
+        raise HTTPConflictException(
+            detail=f"Step {task_history_id} did not run on this host"
+        )
+    status = history.get("status")
+    if status == TaskHistoryStatusEnum.PENDING.value:
+        return PermissionDropResult(status=PermissionDropStatus.IN_FLIGHT)
+    streams = await _drop_streams(tasks_api, task_history_id)
+    if isinstance(streams, PermissionDropResult):
+        return streams
+    return _drop_result(streams, status, history.get("failure_reason"))
+
+
+async def _drop_streams(
+    tasks_api: RemoteAPI, task_history_id: int
+) -> dict[str, str] | PermissionDropResult:
+    """Read a drop step's streams, or the status that stands while they cannot be read.
+
+    :param tasks_api: The tasks API client, already authenticated.
+    :param task_history_id: The drop step's task history id.
+    :return: The step's ``stdout`` and ``stderr``, or an in-flight result while the
+        step has not started or the read times out, or a failed one when its output
+        is gone.
+    """
+    try:
+        async with asyncio.timeout(DROP_READ_TIMEOUT_S):
+            logs = await read_step_logs(
+                tasks_api,
+                task_history_id,
+                keep_whole=frozenset({RECORDS_STREAM}),
+                until=_drop_reported,
+            )
+    except HTTPConflictException, TimeoutError:
+        return PermissionDropResult(status=PermissionDropStatus.IN_FLIGHT)
+    except HTTPGoneException:
+        return PermissionDropResult(
+            status=PermissionDropStatus.FAILED,
+            detail="the drop step's output is gone",
+        )
+    return logs.get(STDOUT_STEP) or {}
+
+
+def _drop_reported(logs: dict[str, dict[str, str]]) -> bool:
+    """Say whether a drop step has printed its whole report, whose last line is the helper's check.
+
+    :param logs: The output read so far, by step and stream.
+    :return: Whether the report's last line has arrived complete.
+    """
+    stdout = logs.get(STDOUT_STEP, {}).get(TaskLogType.STDOUT, "")
+    return stdout.endswith("\n") and PERMISSIONS_REPORT_KEY in parse_capability_report(
+        stdout
+    )
+
+
+def _drop_result(
+    streams: dict[str, str], status: str | None, failure_reason: str | None
+) -> PermissionDropResult:
+    """Read a drop step's report into its result.
+
+    :param streams: The step's ``stdout`` and ``stderr``.
+    :param status: The step's task history status.
+    :param failure_reason: The tasks service's account of the run, when it has one.
+    :return: The drop's status, with the host's new ``agent.permissions`` value when
+        the helper dropped the grants.
+    """
+    report = parse_capability_report(streams.get(TaskLogType.STDOUT, ""))
+    exit_code = report.get(DROP_EXIT_KEY)
+    if exit_code is None and status in IN_FLIGHT_STATUSES:
+        return PermissionDropResult(status=PermissionDropStatus.IN_FLIGHT)
+    if exit_code is None:
+        reason = failure_reason or f"ended {status}"
+        return PermissionDropResult(
+            status=PermissionDropStatus.FAILED,
+            detail=bound_error(f"the drop step printed no result: {reason}"),
+        )
+    if exit_code != "0":
+        output = report.get(DROP_OUTPUT_KEY, "")
+        return PermissionDropResult(
+            status=PermissionDropStatus.FAILED,
+            detail=bound_error(f"the helper exited {exit_code}: {output}"),
+        )
+    summary = permissions_summary(report.get(PERMISSIONS_REPORT_KEY))
+    return PermissionDropResult(
+        status=PermissionDropStatus.OK,
+        permissions=summary.model_dump_json(exclude_defaults=True),
+    )

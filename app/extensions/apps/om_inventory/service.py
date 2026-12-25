@@ -1569,6 +1569,7 @@ PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
         "import.automation_verified",
         "agent.elevation",
         "agent.user",
+        "agent.permissions",
     }
 )
 
@@ -1667,7 +1668,7 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
-    """Project the agent's elevation and username from the host's capability report.
+    """Project the agent's elevation, username and helper permissions from the host's capability report.
 
     The capability probe is host-wide, so every capability scan reads the agent's
     elevation (and its username, when the probe reported a valid one) from the host
@@ -1682,7 +1683,10 @@ def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     if not capability_report:
         return {}
     facts = capability_facts(capability_report)
-    agent: dict[str, Any] = {"elevation": facts["agent.elevation"]}
+    agent: dict[str, Any] = {
+        "elevation": facts["agent.elevation"],
+        "permissions": facts["agent.permissions"],
+    }
     user = facts.get("agent.user")
     if user is not None:
         agent["user"] = user

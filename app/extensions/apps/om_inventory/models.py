@@ -956,6 +956,34 @@ class HostResponse(FreshnessResponse):
     services: list[ServiceResponse] = Field(default_factory=list)
 
 
+class PermissionDropStatus(StrEnum):
+    """Name where a host's permission drop stands, as its step's output shows it.
+
+    :cvar IN_FLIGHT: The step has not printed its result yet.
+    :cvar OK: The helper dropped the grants and the host's permissions are recorded.
+    :cvar FAILED: The helper refused or failed the drop, or the step ended without a
+        result.
+    """
+
+    IN_FLIGHT = "in_flight"
+    OK = "ok"
+    FAILED = "failed"
+
+
+class PermissionDropResult(BaseModel):
+    """Report a permission drop's status and the host's permissions after it.
+
+    :param status: Where the drop stands.
+    :param detail: Why the drop failed, bounded; ``None`` unless it failed.
+    :param permissions: The host's ``agent.permissions`` value as recorded after the
+        drop; ``None`` until the drop is ``ok``.
+    """
+
+    status: PermissionDropStatus
+    detail: str | None = None
+    permissions: str | None = None
+
+
 class ScanSubject(BaseModel):
     """Name one host a scan collects facts on, and the key its observation lands under.
 

@@ -15,6 +15,7 @@
 
 """Test reading why a task history failed, apart from any app that reports it."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -147,6 +148,30 @@ class TestReadStepLogs:
         assert len(prepare_env) == STEP_LOG_TAIL
         assert prepare_env.endswith("the last line\n")
         assert logs["run-script"]["stderr"] == noise
+
+    @pytest.mark.asyncio
+    async def test_stops_once_until_says_yes_while_the_stream_stays_open(self) -> None:
+        """Return what was read once ``until`` is satisfied, closing a stream that never ends."""
+        closed = asyncio.Event()
+
+        async def stream(path: str, **_: Any) -> AsyncIterator[str]:
+            try:
+                yield _line("run-script", "stdout", "a\n")
+                yield _line("run-script", "stdout", "done\n")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        api = MagicMock()
+        api.stream = MagicMock(side_effect=stream)
+
+        async with asyncio.timeout(1):
+            logs = await read_step_logs(
+                api, 7, until=lambda steps: "done" in steps["run-script"]["stdout"]
+            )
+
+        assert logs == {"run-script": {"stdout": "a\ndone\n"}}
+        assert closed.is_set()
 
 
 class TestDescribeTaskFailure:

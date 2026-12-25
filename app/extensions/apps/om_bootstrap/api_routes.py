@@ -49,11 +49,15 @@ from uuid import UUID
 import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi import status as http_status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, model_validator, StringConstraints
 from sqlalchemy.exc import DBAPIError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.api.deps import admit_service_principal, require_minimum_role
+from app.api.deps import (
+    admit_service_principal,
+    require_minimum_role,
+    SERVICE_PRINCIPAL_ID,
+)
 from app.core.auth.models import UserRole
 from app.core.exceptions import (
     HTTPBadRequestException,
@@ -67,7 +71,13 @@ from app.core.utils.fields import NonEmptyStr, UTCDatetime
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.deps import LockedRun
-from app.extensions.apps.om_bootstrap.dispatch import cleanup_run_scripts, dispatch_step
+from app.extensions.apps.om_bootstrap.dispatch import (
+    cleanup_run_scripts,
+    dispatch_step,
+    post_step_script,
+    step_script_filename,
+    write_step_script,
+)
 from app.extensions.apps.om_bootstrap.executor import ExecArtifactAdapter
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import (
@@ -75,8 +85,10 @@ from app.extensions.apps.om_bootstrap.persistence import (
     dump_run_steps,
     parse_host_states,
     parse_run_steps,
+    to_models_elevation,
     to_models_install_method,
     to_models_os,
+    to_strategy_elevation,
     to_strategy_install_method,
     to_strategy_os,
 )
@@ -87,7 +99,7 @@ from app.extensions.apps.om_bootstrap.releases import (
     SupportedOperatingSystem,
 )
 from app.extensions.apps.om_bootstrap.schema import om_bootstrap_schema
-from app.extensions.apps.om_bootstrap.strategies import strategy_for
+from app.extensions.apps.om_bootstrap.strategies import helper_steps, strategy_for
 from app.extensions.apps.om_bootstrap.strategies.packages import (
     build_uninstall_action,
     install_manifest,
@@ -102,6 +114,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
     MemberConfig,
     NO_CONTROL_CHARS_PATTERN,
     OperatingSystem,
+    RunElevation,
     StepAction,
     StepRecord,
     StepStatus,
@@ -124,7 +137,7 @@ from app.extensions.apps.shared.om.step_contract import (
     StepResultKind,
     StepTargetKind,
 )
-from app.extensions.deps import SessionDep, TasksClient
+from app.extensions.deps import ApiCurrentUser, SessionDep, TasksClient
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +212,11 @@ class TriggerRunRequest(BaseModel):
         created rather than starting a second over the same hosts, so a caller
         that retries without having recorded the first run's id cannot double
         it. Omitted means no de-duplication: every call creates a run.
+    :param elevation: How every step reaches root: ``"sudo"`` runs it as
+        ``sudo bash``; ``"helper_sudo"`` and ``"helper_socket"`` run it as the
+        agent's account, sending each root action to the host's Operations helper.
+    :param operation_id: The PMM operation the run belongs to, which helper requests
+        name so the host's grants and records bind to it.
     """
 
     hosts: list[HostName]
@@ -215,6 +233,8 @@ class TriggerRunRequest(BaseModel):
     member_configs: dict[str, MemberConfig] = {}
     create_admin_user: bool = False
     idempotency_key: NonEmptyStr | None = None
+    elevation: RunElevation = RunElevation.SUDO
+    operation_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,64}$")] | None = None
 
 
 class DispatchStepRequest(BaseModel):
@@ -257,6 +277,9 @@ class HostStepParams(BaseModel):
     log_path: str | None = Field(default=None, pattern=_ABSOLUTE_PATH_PATTERN)
 
 
+_OPERATION_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
+
+
 class HostStepWrite(BaseModel):
     """Request one operation host step, dispatched through the executor adapter.
 
@@ -274,6 +297,11 @@ class HostStepWrite(BaseModel):
     :param params: The sealed per-member plan the step needs.
     :param measured: The host's measured elevation capability, gated fail-closed
         against the step's ``root`` privilege before anything is submitted.
+    :param elevation: How the step reaches root: ``"sudo"`` runs it as root;
+        ``"helper_sudo"`` and ``"helper_socket"`` run it as the agent's account,
+        asking the host's Operations helper for each removal.
+    :param operation_id: The uninstall operation the helper's calls are made for;
+        required with a helper ``elevation``.
     """
 
     run_id: UUID
@@ -286,6 +314,21 @@ class HostStepWrite(BaseModel):
     target: HostName
     params: HostStepParams
     measured: AgentElevation
+    elevation: RunElevation = RunElevation.SUDO
+    operation_id: (
+        Annotated[str, StringConstraints(pattern=_OPERATION_ID_PATTERN)] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _helper_names_the_operation(self) -> HostStepWrite:
+        """Require ``operation_id`` with a helper elevation.
+
+        :return: The validated request.
+        :raises ValueError: When a helper elevation comes without ``operation_id``.
+        """
+        if self.elevation is not RunElevation.SUDO and self.operation_id is None:
+            raise ValueError("a helper elevation needs operation_id")
+        return self
 
 
 class HostStepResponse(BaseModel):
@@ -333,6 +376,142 @@ class HostStepObservation(BaseModel):
     status: HostStepStatus
     detail: str | None
     task_history_id: int | None
+
+
+class PermissionStepKind(StrEnum):
+    """Name the host-side permission work pmm-managed asks for.
+
+    :cvar REQUEST: Leave an operation's plan in the agent's spool for the host
+        admin to approve by its code.
+    :cvar DROP: Drop an operation's once grant and remove its spool requests, or
+        drop one grant or every grant on the host.
+    """
+
+    REQUEST = "request"
+    DROP = "drop"
+
+
+_PLAN_CODE_PATTERN = r"^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$"
+_GRANT_ID_PATTERN = r"^[0-9a-f]{16}$"
+#: Prose for the host admin: spaces allowed, control characters not.
+_PLAN_WHY_PATTERN = r"^[^\x00-\x1f\x7f]*$"
+
+
+class PermissionPlanAction(BaseModel):
+    """Describe one action a plan allows, as the host's helper reads it.
+
+    :param action: The helper action, e.g. ``"service.restart"``.
+    :param args: Values the plan fixes; an action may use no other value for them.
+    :param max: How many times the action may run under the plan.
+    :param why: What the operation needs the action for, shown to the host admin.
+    """
+
+    action: Annotated[str, StringConstraints(pattern=r"^[a-z]+\.[a-z_]+$")]
+    args: dict[
+        str, Annotated[str, StringConstraints(pattern=NO_CONTROL_CHARS_PATTERN)]
+    ] = {}
+    max: int = Field(ge=1, le=10)
+    why: Annotated[
+        str, StringConstraints(max_length=200, pattern=_PLAN_WHY_PATTERN)
+    ] = ""
+
+
+class PermissionPlan(BaseModel):
+    """Describe one host's part of an operation's plan, for the host admin to approve.
+
+    :param code: The approval code the host admin types, e.g. ``"7Q4M-2KXD"``.
+    :param operation_id: The operation the plan is bound to.
+    :param operation_kind: The operation's kind, e.g. ``"install"``.
+    :param host: The host the plan is for.
+    :param requested: When the plan was made.
+    :param expires: When an unapproved or unused plan stops counting.
+    :param actions: The actions the plan allows, each at most its own count.
+    """
+
+    code: Annotated[str, StringConstraints(pattern=_PLAN_CODE_PATTERN)]
+    operation_id: Annotated[str, StringConstraints(pattern=_OPERATION_ID_PATTERN)]
+    operation_kind: Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,32}$")]
+    host: HostName
+    requested: UTCDatetime
+    expires: UTCDatetime
+    actions: list[PermissionPlanAction] = Field(min_length=1, max_length=64)
+
+
+class PermissionStepWrite(BaseModel):
+    """Request one host-side permission step for an operation.
+
+    :param kind: Whether to leave a plan or drop grants.
+    :param target: The executor-side host name the step runs on.
+    :param elevation: How the host's helper is reached; never ``"sudo"``.
+    :param operation_id: The operation the step is for; a drop by it drops that
+        operation's once grant.
+    :param grant_id: The one grant a drop removes, when it names no operation.
+    :param drop_all: Whether a drop removes every grant on the host.
+    :param confirm_permanent: Whether the PMM user confirmed that a drop may
+        remove a permanent grant, which a host admin made; the helper refuses
+        such a drop without it.
+    :param plan: The plan to leave, for ``"request"``.
+    :param codes: The operation's approval codes whose spool requests a
+        ``"drop"`` removes.
+    """
+
+    kind: PermissionStepKind
+    target: HostName
+    elevation: RunElevation
+    operation_id: (
+        Annotated[str, StringConstraints(pattern=_OPERATION_ID_PATTERN)] | None
+    ) = None
+    grant_id: Annotated[str, StringConstraints(pattern=_GRANT_ID_PATTERN)] | None = None
+    drop_all: bool = False
+    confirm_permanent: bool = False
+    plan: PermissionPlan | None = None
+    codes: list[Annotated[str, StringConstraints(pattern=_PLAN_CODE_PATTERN)]] = Field(
+        default=[], max_length=16
+    )
+
+    @model_validator(mode="after")
+    def _check_kind(self) -> PermissionStepWrite:
+        """Require a helper route, a request's plan, and one selector for a drop.
+
+        :return: The validated request.
+        :raises ValueError: When the request is inconsistent.
+        """
+        if self.elevation is RunElevation.SUDO:
+            raise ValueError("a permission step needs a helper elevation")
+        if self.kind is PermissionStepKind.REQUEST:
+            if self.plan is None or self.plan.operation_id != self.operation_id:
+                raise ValueError("a request carries a plan bound to operation_id")
+            return self
+        selectors = [
+            self.operation_id is not None,
+            self.grant_id is not None,
+            self.drop_all,
+        ]
+        if selectors.count(True) != 1:
+            raise ValueError("a drop names one of operation_id, grant_id or drop_all")
+        if self.codes and self.operation_id is None:
+            raise ValueError("only an operation's drop removes its requests")
+        return self
+
+    def drop_filter(self) -> dict[str, str | bool]:
+        """Return the helper's drop filter for this drop.
+
+        :return: The filter, naming the operation, the grant, or every grant.
+        """
+        if self.operation_id is not None:
+            return {"operation_id": self.operation_id}
+        if self.grant_id is not None:
+            return {"grant_id": self.grant_id}
+        return {"all": True}
+
+
+class PermissionStepResponse(BaseModel):
+    """Report the accepted permission step to observe through ``/host-steps``.
+
+    :param submission_id: The submission to observe.
+    """
+
+    submission_id: str
 
 
 class FinishRunRequest(BaseModel):
@@ -676,6 +855,8 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
         member_configs=request.member_configs,
         create_admin_user=request.create_admin_user,
         hosts=request.hosts,
+        elevation=request.elevation,
+        operation_id=request.operation_id,
     )
     strategy = _strategy_for(request.install_method)
     supported = supported_operating_system(request.os)
@@ -716,6 +897,8 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
         hosts=dump_host_states(host_states),
         run_steps=dump_run_steps(run_steps),
         idempotency_key=request.idempotency_key,
+        elevation=to_models_elevation(request.elevation),
+        operation_id=request.operation_id,
     )
     if request.idempotency_key is None:
         run = await BootstrapRunManager.save(session, planned)
@@ -859,6 +1042,8 @@ def _spec_for(run: BootstrapRun) -> tuple[InstallStrategy, BootstrapSpec]:
             step.name == CREATE_ADMIN_USER_STEP for step in parse_run_steps(run)
         ),
         hosts=[state.host for state in parse_host_states(run)],
+        elevation=to_strategy_elevation(run.elevation),
+        operation_id=run.operation_id,
     )
     return _strategy_for(install_method), spec
 
@@ -1275,10 +1460,11 @@ async def dispatch_operation_host_step(
     """Dispatch one operation host step through the exec-artifact executor adapter.
 
     The generic host-step seam the shared Operations lifecycle drives: it builds
-    the step's argv by reusing the install strategy's own rollback builders
-    (:func:`~app.extensions.apps.om_bootstrap.strategies.packages.build_uninstall_action`),
-    gates the step's ``root`` privilege against the host's measured elevation
-    fail-closed, records the dispatch and submits it under the recorded token, so
+    the step's argv with
+    :func:`~app.extensions.apps.om_bootstrap.strategies.packages.build_uninstall_action`,
+    gates a ``root`` step's privilege against the host's measured elevation
+    fail-closed - a step routed through the host's helper runs as the agent's
+    account and needs none - records the dispatch and submits it under the recorded token, so
     a retry re-submits the same job rather than a second one. It returns as soon
     as the dispatch is accepted - the step's own result is read later by
     observing the returned submission - the same fire-and-forget shape the run's
@@ -1301,9 +1487,11 @@ async def dispatch_operation_host_step(
         os_=body.params.os,
         data_path=body.params.data_path,
         log_path=body.params.log_path,
+        elevation=body.elevation,
+        operation_id=body.operation_id,
     )
     contract = StepContract(
-        privilege=StepPrivilege.ROOT,
+        privilege=StepPrivilege.ROOT if action.as_root else StepPrivilege.NONE,
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
         destroy_intent=body.step_kind is UninstallStepKind.UNINSTALL_STOP,
@@ -1317,10 +1505,15 @@ async def dispatch_operation_host_step(
             "os": body.params.os.value,
             "data_path": body.params.data_path,
             "log_path": body.params.log_path or "",
+            "elevation": body.elevation.value,
         },
     )
     adapter = ExecArtifactAdapter(
-        session, tasks_client, request, step_timeout_s=action.timeout_s
+        session,
+        tasks_client,
+        request,
+        step_timeout_s=action.timeout_s,
+        as_root=action.as_root,
     )
     try:
         with tasks_client.auth(get_internal_token()):
@@ -1379,6 +1572,59 @@ def _to_host_step_observation(observation: ExecutorObservation) -> HostStepObser
     return HostStepObservation(
         status=status, detail=detail, task_history_id=observation.task_history_id
     )
+
+
+@router.post("/permission-steps", status_code=http_status.HTTP_202_ACCEPTED)
+@require_minimum_role(UserRole.ADMIN)
+@admit_service_principal
+async def dispatch_permission_step(
+    body: PermissionStepWrite,
+    request: Request,
+    tasks_client: TasksClient,
+    caller: ApiCurrentUser,
+) -> PermissionStepResponse:
+    """Run one permission step on a host as the agent's own account.
+
+    A request writes the plan into the agent's spool, where the host admin's
+    ``pmm-operations approve <code>`` reads it; a drop asks the host's helper to
+    drop the operation's once grant, one grant, or every grant. Neither runs as root. Observe the returned
+    submission through :func:`observe_operation_host_step`.
+
+    A drop a PMM user asked for names that user to the helper, whose audit then
+    records who in PMM dropped the grants; a drop PMM makes for itself names no one.
+
+    :param body: The permission step.
+    :param request: The current request, whose host builds the artifact URL.
+    :param tasks_client: The Tasks API client, authenticated here with PMM
+        Extensions' internal token rather than the caller's.
+    :param caller: The authenticated caller: a PMM user, or the service
+        principal for PMM's own work.
+    :return: The accepted submission.
+    :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
+        history id.
+    """
+    if body.kind is PermissionStepKind.REQUEST and body.plan is not None:
+        script = helper_steps.request_script(
+            body.plan.code, body.plan.model_dump(mode="json")
+        )
+    else:
+        pmm_user = None if caller.id == SERVICE_PRINCIPAL_ID else caller.username
+        script = helper_steps.drop_script(
+            body.elevation,
+            body.drop_filter(),
+            body.codes,
+            pmm_user,
+            confirm_permanent=body.confirm_permanent,
+        )
+    run_key = f"permissions-{body.operation_id or body.grant_id or 'all'}"
+    action = StepAction(command=["sh", "-c", script], timeout_s=60, as_root=False)
+    _, digest = await write_step_script(run_key, body.target, body.kind.value, action)
+    filename = step_script_filename(run_key, body.target, body.kind.value)
+    with tasks_client.auth(get_internal_token()):
+        task_id = await post_step_script(
+            tasks_client, request, body.target, filename, digest, as_root=False
+        )
+    return PermissionStepResponse(submission_id=str(task_id))
 
 
 @router.get("/host-steps/{submission_id}")

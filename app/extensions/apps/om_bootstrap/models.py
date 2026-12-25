@@ -99,6 +99,14 @@ class BootstrapRunStatus(StrEnum):
     ROLLED_BACK = "rolled_back"
 
 
+class RunElevation(StrEnum):
+    """Enumerate how a run's privileged work reaches root, spelled again from ``strategy``."""
+
+    SUDO = "sudo"
+    HELPER_SUDO = "helper_sudo"
+    HELPER_SOCKET = "helper_socket"
+
+
 class BootstrapRun(BaseUUIDSQLModel, table=True):
     """Record one provisioning run: a spec, its planned steps, applied to hosts.
 
@@ -124,6 +132,9 @@ class BootstrapRun(BaseUUIDSQLModel, table=True):
     :param log_path: Where mongod writes its log file on every host in this run.
     :param port: The port mongod listens on, on every host in this run.
     :param bind_ip: The interface(s) mongod listens on, on every host in this run.
+    :param elevation: How the run's privileged work reaches root on every host.
+    :param operation_id: The PMM operation the run belongs to, named in helper
+        requests; ``None`` for a run started without one.
     :param hosts: One :class:`~app.extensions.apps.om_bootstrap.strategy.HostBootstrapState`
         per host, as plain JSON (``model_dump()``, not re-validated on read —
         callers that need the typed shape back use
@@ -179,6 +190,15 @@ class BootstrapRun(BaseUUIDSQLModel, table=True):
             nullable=False,
         ),
     )
+    elevation: RunElevation = SQLField(
+        default=RunElevation.SUDO,
+        sa_column=Column(
+            EnumField(RunElevation, native_enum=False, create_constraint=True),
+            nullable=False,
+            server_default=RunElevation.SUDO.name,
+        ),
+    )
+    operation_id: str | None = SQLField(default=None, sa_type=Text)
     mongodb_version: str
     replica_set_name: str = SQLField(sa_type=Text)
     # Defaults match TriggerRunRequest's own, and this table's migration carries

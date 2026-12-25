@@ -37,17 +37,165 @@ import re
 import shlex
 from enum import StrEnum
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from app.core.utils.fields import UTCDatetime
 from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.apps.shared.om.step_contract import AgentElevation
 
 __all__ = [
     "CAPABILITY_FACT_CLASSES",
+    "DROP_EXIT_KEY",
+    "DROP_OUTPUT_KEY",
+    "OPERATIONS_HELPER_PATH",
+    "PERMISSIONS_FACT",
+    "PERMISSIONS_REPORT_KEY",
     "DerivedCapability",
+    "PermissionsState",
+    "PermissionsSummary",
     "build_capability_script",
     "capability_facts",
     "elevation_runs_anything",
     "parse_capability_report",
+    "permissions_report_script",
+    "permissions_summary",
 ]
+
+
+#: The Operations helper's fixed path, which a host admin installs with
+#: ``pmm-operations``; the host's sudo rules name it and nothing else.
+OPERATIONS_HELPER_PATH = "/usr/libexec/pmm-operations/helper"
+
+#: The fact that carries the helper's ``check`` answer, as :class:`PermissionsSummary` JSON.
+PERMISSIONS_FACT = "agent.permissions"
+
+#: The report key a drop step prints its helper drop's exit code under.
+DROP_EXIT_KEY = "drop_rc"
+
+#: The report key a drop step prints its helper drop's output under, on one line.
+DROP_OUTPUT_KEY = "drop_out"
+
+#: The report key a script prints the helper's ``check`` answer under.
+PERMISSIONS_REPORT_KEY = "permissions"
+
+#: Longest helper answer the probe carries; a larger one reads as unanswered.
+_MAX_PERMISSIONS_REPORT = 32768
+
+
+class PermissionsState(StrEnum):
+    """Name what a host's Operations helper reported, as ``agent.permissions`` carries it.
+
+    :cvar ABSENT: No helper is installed; the agent's own elevation applies.
+    :cvar UNANSWERED: The helper is installed but gave no readable answer.
+    :cvar NO_POLICY: The helper answered, but the host admin has not set it up.
+    :cvar REFUSED: The helper refused the agent's account.
+    :cvar READY: The helper is set up for the agent's account.
+    """
+
+    ABSENT = "absent"
+    UNANSWERED = "unanswered"
+    NO_POLICY = "no_policy"
+    REFUSED = "refused"
+    READY = "ready"
+
+
+class _HelperGrant(BaseModel):
+    """Represent one grant as the helper's ``check`` reports it.
+
+    :param id: The grant's id on the host.
+    :param groups: The permission groups it covers.
+    :param kind: ``once``, ``for``, ``default`` or ``permanent``.
+    :param ends: When it ends; ``None`` for a permanent grant.
+    :param operation_id: The operation a ``once`` grant is bound to.
+    :param created: When it was made.
+    :param by: Who made it on the host, e.g. ``"root"``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    groups: list[str]
+    kind: str
+    ends: UTCDatetime | None = None
+    operation_id: str | None = None
+    created: UTCDatetime | None = None
+    by: str | None = None
+
+
+class _HelperCheck(BaseModel):
+    """Represent the helper's ``check`` result, the part the fact keeps.
+
+    :param version: The helper's version.
+    :param helper_sha256: The helper binary's checksum.
+    :param policy_error: Why the host's policy is unusable, when it is.
+    :param account: The account the host admin set the helper up for.
+    :param elevation: ``sudo`` or ``socket``, the one path the helper accepts.
+    :param ceilings: Each group's ceiling on the host.
+    :param longest: Each group's longest grant on the host.
+    :param path_roots: The folders data and log paths must sit under.
+    :param granted: The groups a standing grant covers now.
+    :param grants: Every active grant.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    version: str
+    helper_sha256: str | None = None
+    policy_error: str | None = None
+    account: str | None = None
+    elevation: str | None = None
+    ceilings: dict[str, str] = {}
+    longest: dict[str, str] = {}
+    path_roots: list[str] = []
+    granted: list[str] | None = None
+    grants: list[_HelperGrant] | None = None
+
+
+class _HelperResponse(BaseModel):
+    """Represent the helper's answer envelope.
+
+    :param ok: Whether the helper answered the request.
+    :param error: Why it did not.
+    :param check: The ``check`` result.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool
+    error: str | None = None
+    check: _HelperCheck | None = None
+
+
+class PermissionsSummary(BaseModel):
+    """Carry what a host's Operations helper allows the agent, as one public fact.
+
+    Serialized to JSON as the ``agent.permissions`` fact value. It names groups,
+    grant kinds and end times, never a secret.
+
+    :param state: What the helper reported.
+    :param version: The helper's version, when it answered.
+    :param account: The account the helper is set up for.
+    :param elevation: ``sudo`` or ``socket``, the one path the helper accepts.
+    :param helper_sha256: The helper binary's checksum.
+    :param ceilings: Each group's ceiling on the host.
+    :param longest: Each group's longest grant on the host.
+    :param path_roots: The folders data and log paths must sit under.
+    :param granted: The groups a standing grant covers now.
+    :param grants: Every active grant, standing or bound to one operation.
+    :param error: Why the helper is unusable, when it is.
+    """
+
+    state: PermissionsState
+    version: str | None = None
+    account: str | None = None
+    elevation: str | None = None
+    helper_sha256: str | None = None
+    ceilings: dict[str, str] = {}
+    longest: dict[str, str] = {}
+    path_roots: list[str] = []
+    granted: list[str] = []
+    grants: list[_HelperGrant] = []
+    error: str | None = None
 
 
 class DerivedCapability(StrEnum):
@@ -73,6 +221,7 @@ class DerivedCapability(StrEnum):
 CAPABILITY_FACT_CLASSES: dict[str, FactClass] = {
     "agent.elevation": FactClass.PUBLIC,
     "agent.user": FactClass.PUBLIC,
+    PERMISSIONS_FACT: FactClass.PUBLIC,
     "host.unit_control": FactClass.PUBLIC,
     "host.config_writable": FactClass.PUBLIC,
     "host.package_install": FactClass.PUBLIC,
@@ -145,6 +294,24 @@ def build_capability_script(*, config_path: str, keyfile_path: str) -> str:
         'else echo "direct_config_writable=0"; fi\n'
         f'if [ -r {keyfile} ]; then echo "direct_keyfile_readable=1"; '
         'else echo "direct_keyfile_readable=0"; fi\n'
+        f"{permissions_report_script()}"
+    )
+
+
+def permissions_report_script(helper_path: str = OPERATIONS_HELPER_PATH) -> str:
+    """Return the shell line that prints the helper's ``check`` answer as ``permissions=``.
+
+    It prints ``absent`` when the helper is not installed and ``unanswered`` when it
+    gives no answer; :func:`permissions_summary` reads the value.
+
+    :param helper_path: The helper to ask.
+    :return: One shell line, ending with a newline.
+    """
+    return (
+        f"if [ -x {helper_path} ]; then "
+        f"perms=$({helper_path} check </dev/null 2>/dev/null | tr -d '\\n'); "
+        f'echo "{PERMISSIONS_REPORT_KEY}=${{perms:-unanswered}}"; '
+        f'else echo "{PERMISSIONS_REPORT_KEY}=absent"; fi\n'
     )
 
 
@@ -276,4 +443,48 @@ def capability_facts(output: str) -> dict[str, str]:
     }
     if user is not None:
         facts["agent.user"] = user
+    facts[PERMISSIONS_FACT] = permissions_summary(
+        report.get(PERMISSIONS_REPORT_KEY)
+    ).model_dump_json(exclude_defaults=True)
     return facts
+
+
+def permissions_summary(raw: str | None) -> PermissionsSummary:
+    """Read the helper's ``check`` answer from the probe into the public summary.
+
+    The answer comes from the host, so it is parsed strictly and anything that does
+    not parse reads as unanswered rather than as a grant.
+
+    :param raw: The probe's ``permissions`` value: ``absent``, ``unanswered``, or the
+        helper's JSON answer; ``None`` when an older probe did not report it.
+    :return: The summary.
+    """
+    if raw is None or raw == PermissionsState.ABSENT.value:
+        return PermissionsSummary(state=PermissionsState.ABSENT)
+    if len(raw) > _MAX_PERMISSIONS_REPORT:
+        return PermissionsSummary(state=PermissionsState.UNANSWERED)
+    try:
+        response = _HelperResponse.model_validate_json(raw)
+    except ValidationError:
+        return PermissionsSummary(state=PermissionsState.UNANSWERED)
+    check = response.check
+    if not response.ok or check is None:
+        return PermissionsSummary(state=PermissionsState.REFUSED, error=response.error)
+    if check.policy_error or check.account is None:
+        return PermissionsSummary(
+            state=PermissionsState.NO_POLICY,
+            version=check.version,
+            error=check.policy_error,
+        )
+    return PermissionsSummary(
+        state=PermissionsState.READY,
+        version=check.version,
+        account=check.account,
+        elevation=check.elevation,
+        helper_sha256=check.helper_sha256,
+        ceilings=check.ceilings,
+        longest=check.longest,
+        path_roots=check.path_roots,
+        granted=check.granted or [],
+        grants=check.grants or [],
+    )

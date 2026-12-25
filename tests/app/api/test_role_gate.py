@@ -68,6 +68,8 @@ SERVICE_PRINCIPAL_ROUTES: Final = frozenset(
         # pmm-managed: the bootstrap stepper, and an operation's host steps.
         ("extensions", "POST", "/api/apps/om_bootstrap/runs"),
         ("extensions", "POST", "/api/apps/om_bootstrap/host-steps"),
+        # pmm-managed: leave an operation's plan on a host, or drop its grant.
+        ("extensions", "POST", "/api/apps/om_bootstrap/permission-steps"),
         (
             "extensions",
             "POST",

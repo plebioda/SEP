@@ -180,6 +180,21 @@ CREATE_ADMIN_USER_STEP = "create_admin_user"
 CREATE_PMM_AUTOMATION_USER_STEP = "create_pmm_automation_user"
 
 
+class RunElevation(StrEnum):
+    """Name how a run's privileged work reaches root, persisted on the run.
+
+    :cvar SUDO: Steps run as ``sudo bash``.
+    :cvar HELPER_SUDO: Steps run as the agent's account and reach the host's
+        Operations helper through sudo.
+    :cvar HELPER_SOCKET: Steps run as the agent's account and reach the helper over
+        its socket.
+    """
+
+    SUDO = "sudo"
+    HELPER_SUDO = "helper_sudo"
+    HELPER_SOCKET = "helper_socket"
+
+
 class BootstrapSpec(BaseModel):
     """Hold what one host's bootstrap needs to know to plan and build its steps.
 
@@ -214,6 +229,9 @@ class BootstrapSpec(BaseModel):
         administrator, alongside PMM's monitoring user.
     :param hosts: Every host in the run, in run order: the names ``rs.initiate``
         gives the members, which ``pre_check`` checks each host can resolve.
+    :param elevation: How the run's privileged work reaches root on every host.
+    :param operation_id: The PMM operation the run belongs to, which a helper-routed
+        step names in every request so the host's grants and records bind to it.
     """
 
     install_method: InstallMethod
@@ -228,6 +246,8 @@ class BootstrapSpec(BaseModel):
     member_configs: dict[str, MemberConfig] = {}
     create_admin_user: bool = False
     hosts: list[str]
+    elevation: RunElevation = RunElevation.SUDO
+    operation_id: str | None = None
 
 
 class StepAction(BaseModel):
@@ -243,10 +263,12 @@ class StepAction(BaseModel):
         :func:`~app.extensions.apps.om_bootstrap.dispatch.build_step_script`).
     :param timeout_s: How long the step may run, in seconds, before it is killed
         and fails.
+    :param as_root: Whether the step runs as root, or as the agent's own account.
     """
 
     command: list[str]
     timeout_s: int = 120
+    as_root: bool = True
 
 
 class StepRecord(BaseModel):

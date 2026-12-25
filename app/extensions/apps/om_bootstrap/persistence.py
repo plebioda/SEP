@@ -34,6 +34,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     InstallMethod,
     OperatingSystem,
+    RunElevation,
     StepRecord,
 )
 
@@ -42,8 +43,10 @@ __all__ = [
     "dump_run_steps",
     "parse_host_states",
     "parse_run_steps",
+    "to_models_elevation",
     "to_models_install_method",
     "to_models_os",
+    "to_strategy_elevation",
     "to_strategy_install_method",
     "to_strategy_os",
 ]
@@ -63,6 +66,13 @@ def _assert_enums_match() -> None:
         raise AssertionError(
             f"models.InstallMethod {actual_methods} has drifted from "
             f"strategy.InstallMethod {expected_methods}"
+        )
+    expected_elevation = {member.value for member in RunElevation}
+    actual_elevation = {member.value for member in models.RunElevation}
+    if expected_elevation != actual_elevation:
+        raise AssertionError(
+            f"models.RunElevation {actual_elevation} has drifted from "
+            f"strategy.RunElevation {expected_elevation}"
         )
     expected_os = {member.value for member in OperatingSystem}
     actual_os = {member.value for member in models.OperatingSystem}
@@ -115,6 +125,24 @@ def to_models_install_method(value: InstallMethod) -> models.InstallMethod:
     :return: The equivalent ``models.py`` member.
     """
     return models.InstallMethod(value.value)
+
+
+def to_models_elevation(value: RunElevation) -> models.RunElevation:
+    """Convert a ``strategy.py`` run elevation to ``models.py``'s spelled-again one.
+
+    :param value: The strategy-typed value.
+    :return: The equivalent ``models.py`` member.
+    """
+    return models.RunElevation(value.value)
+
+
+def to_strategy_elevation(value: models.RunElevation) -> RunElevation:
+    """Convert ``models.py``'s spelled-again run elevation to ``strategy.py``'s.
+
+    :param value: The persisted value.
+    :return: The equivalent ``strategy.py`` member.
+    """
+    return RunElevation(value.value)
 
 
 def to_models_os(value: OperatingSystem) -> models.OperatingSystem:
