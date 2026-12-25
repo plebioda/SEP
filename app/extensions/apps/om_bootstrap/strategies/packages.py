@@ -55,6 +55,8 @@ from app.extensions.apps.om_bootstrap.releases import (
     ReleaseMatch,
     supported_operating_system,
 )
+from app.extensions.apps.om_bootstrap.strategies import helper_steps
+from app.extensions.apps.om_bootstrap.strategies.helper_steps import HelperGroup
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
     CREATE_ADMIN_USER_STEP,
@@ -63,6 +65,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
     InstallMethod,
     MemberConfig,
     OperatingSystem,
+    RunElevation,
     StepAction,
     StepStatus,
     UninstallStepKind,
@@ -788,6 +791,32 @@ def _owned_step(body: str, run_id: str, *, timeout_s: int = 30) -> StepAction:
     return _shell_step(f"{guard} || exit 0\n{body}\n", timeout_s=timeout_s)
 
 
+def _helper_operation_id(spec: BootstrapSpec, step_name: str) -> str:
+    """Return the operation id a helper-routed step names in its requests.
+
+    :param spec: The host's bootstrap spec.
+    :param step_name: The step being built, for the error message.
+    :return: The PMM operation id, or the run id for a run started without one.
+    :raises ValueError: If the spec carries neither.
+    """
+    return spec.operation_id or _require_run_id(spec, step_name)
+
+
+def _helper_action(spec: BootstrapSpec, body: str, *, timeout_s: int) -> StepAction:
+    """Build a step that runs ``body`` as the agent's account, after the helper preamble.
+
+    :param spec: The host's bootstrap spec, which says how the helper is reached.
+    :param body: The step's shell body, calling ``om_helper``.
+    :param timeout_s: How long the step may run, in seconds.
+    :return: The step action, not run as root.
+    """
+    return StepAction(
+        command=["sh", "-c", f"{helper_steps.preamble(spec.elevation)}{body}\n"],
+        timeout_s=timeout_s,
+        as_root=False,
+    )
+
+
 class PackagesInstallStrategy:
     """Install Percona Server for MongoDB from Percona's Ubuntu/Rocky packages."""
 
@@ -834,6 +863,8 @@ class PackagesInstallStrategy:
             ``distribute_keyfile`` is built without ``params["key_file_content"]``,
             or ``install_package`` is built without ``spec.run_id``.
         """
+        if spec.elevation is not RunElevation.SUDO:
+            return self._build_helper_step(step_name, host, spec, params)
         builders = {
             "distribute_keyfile": lambda s: self._distribute_keyfile(s, params),
             PRE_CHECK: lambda s: self._pre_check(s, host),
@@ -1170,6 +1201,181 @@ class PackagesInstallStrategy:
             timeout_s=_wait_for_mongod_max_s() + 30,
         )
 
+    def _build_helper_step(
+        self,
+        step_name: str,
+        host: str,
+        spec: BootstrapSpec,
+        params: dict[str, str] | None,
+    ) -> StepAction:
+        """Build one forward step that runs as the agent's account.
+
+        ``pre_check`` and ``verify`` only read, so they run unchanged without root.
+        Every other step sends its root work to the host's Operations helper, one
+        request per action, and fails with the helper's own message on a refusal.
+
+        :param step_name: One of :meth:`plan_steps`' names.
+        :param host: The node name being bootstrapped.
+        :param spec: The host's bootstrap spec, routed through the helper.
+        :param params: ``{"key_file_content": ...}`` for ``distribute_keyfile``.
+        :return: The step action, not run as root.
+        :raises ValueError: If ``step_name`` is not one of :meth:`plan_steps`' names,
+            ``distribute_keyfile`` is built without ``params["key_file_content"]``,
+            or a step bound to the run is built without ``spec.run_id``.
+        """
+        if step_name in (PRE_CHECK, "verify"):
+            root_spec = spec.model_copy(update={"elevation": RunElevation.SUDO})
+            action = self.build_step(step_name, host, root_spec, params)
+            return action.model_copy(update={"as_root": False})
+        op = _helper_operation_id(spec, step_name)
+        call = helper_steps.call
+        timeout_s = 60
+        if step_name == "configure_repository":
+            body = call(
+                HelperGroup.PACKAGES,
+                "packages.release_line",
+                op,
+                line=_psmdb_channel(spec.mongodb_version),
+            )
+            timeout_s = 240
+        elif step_name == INSTALL_PACKAGE:
+            run_id = _require_run_id(spec, INSTALL_PACKAGE)
+            body = "\n".join(
+                [
+                    call(HelperGroup.CONFIG, "marker.set", op, run_id=run_id),
+                    call(HelperGroup.PACKAGES, "packages.install", op),
+                ]
+            )
+            timeout_s = 1200
+        elif step_name == "distribute_keyfile":
+            if not params or "key_file_content" not in params:
+                raise ValueError(
+                    "distribute_keyfile requires params['key_file_content']"
+                )
+            digest, write = helper_steps.payload(params["key_file_content"])
+            body = f"{write}\n{call(HelperGroup.CONFIG, 'keyfile.write', op, sha256=digest)}"
+        elif step_name == "configure_mongod":
+            digest, write = helper_steps.payload(
+                _mongod_config(spec, host, with_auth=False)
+            )
+            body = "\n".join(
+                [
+                    call(HelperGroup.CONFIG, "dirs.create", op, path=spec.data_path),
+                    call(
+                        HelperGroup.CONFIG,
+                        "dirs.create",
+                        op,
+                        path=posixpath.dirname(spec.log_path),
+                    ),
+                    write,
+                    call(HelperGroup.CONFIG, "config.write", op, sha256=digest),
+                ]
+            )
+        elif step_name == "start_service":
+            restart = call(HelperGroup.SERVICE, "service.restart", op)
+            body = "\n".join(
+                [
+                    _mongod_diagnostics(spec),
+                    call(HelperGroup.SERVICE, "service.enable", op),
+                    _run_or_explain(restart),
+                ]
+            )
+        else:
+            raise ValueError(
+                f"{step_name!r} is not a PackagesInstallStrategy step; "
+                f"expected one of {self.plan_steps(spec)}"
+            )
+        return _helper_action(spec, body, timeout_s=timeout_s)
+
+    def _helper_enable_auth(self, spec: BootstrapSpec, host: str) -> StepAction:
+        """Turn authorization on through the helper, as :meth:`_enable_auth` does as root.
+
+        :param spec: The host's bootstrap spec, routed through the helper.
+        :param host: The host being configured, which decides its ``bindIp``.
+        :return: The step action, not run as root.
+        """
+        op = _helper_operation_id(spec, "enable_auth")
+        digest, write = helper_steps.payload(_mongod_config(spec, host, with_auth=True))
+        body = "\n".join(
+            [
+                write,
+                helper_steps.call(
+                    HelperGroup.CONFIG, "config.write", op, sha256=digest
+                ),
+                helper_steps.call(HelperGroup.SERVICE, "service.restart", op),
+                _wait_for_mongod_command(spec.port),
+            ]
+        )
+        return _helper_action(
+            spec, body, timeout_s=MONGOD_RESTART_ALLOWANCE_S + _wait_for_mongod_max_s()
+        )
+
+    def _build_helper_rollback_step(
+        self, step_name: str, spec: BootstrapSpec, run_id: str
+    ) -> StepAction:
+        """Build one rollback step that asks the helper to undo only its own work.
+
+        The helper removes a file, package or folder only when its records show it
+        created it, and keeps what it found on the host; such a refusal is reported
+        and the rollback goes on.
+
+        :param step_name: One of :meth:`plan_rollback_steps`' names.
+        :param spec: The host's bootstrap spec, routed through the helper.
+        :param run_id: The run the rollback belongs to.
+        :return: The step action, not run as root, a no-op on a host this run never
+            claimed.
+        """
+        op = _helper_operation_id(spec, step_name)
+        call, soft = helper_steps.call, helper_steps.soft_call
+        bodies = {
+            "stop_service": (
+                f"{call(HelperGroup.SERVICE, 'service.stop', op)} || true\n"
+                f"{call(HelperGroup.SERVICE, 'service.disable', op)} || true"
+            ),
+            "remove_config": soft(
+                HelperGroup.REMOVE,
+                "remove.config",
+                op,
+                f"remove_config: {CONFIG_PATH} was not written by this operation; kept",
+            ),
+            "remove_keyfile": soft(
+                HelperGroup.REMOVE,
+                "remove.keyfile",
+                op,
+                f"remove_keyfile: {KEY_FILE_PATH} was not written by this operation; kept",
+            ),
+            "purge_package": soft(
+                HelperGroup.REMOVE,
+                "remove.packages",
+                op,
+                "purge_package: this operation installed no packages; nothing removed",
+            ),
+            "remove_data": "\n".join(
+                [
+                    soft(
+                        HelperGroup.REMOVE,
+                        "remove.data",
+                        op,
+                        f"remove_data: {spec.data_path} was not created by this "
+                        "operation; kept",
+                        path=spec.data_path,
+                    ),
+                    soft(
+                        HelperGroup.REMOVE,
+                        "remove.marker",
+                        op,
+                        "remove_data: the install marker was not written by this "
+                        "operation; kept",
+                    ),
+                ]
+            ),
+        }
+        timeout_s = 900 if step_name == "purge_package" else 120
+        preamble = helper_steps.preamble(spec.elevation)
+        return _owned_step(
+            f"{preamble}{bodies[step_name]}", run_id, timeout_s=timeout_s
+        ).model_copy(update={"as_root": False})
+
     def _require_package_manager(self, os_: OperatingSystem) -> str:
         """Map a supported OS to its package manager, or reject an unsupported one.
 
@@ -1221,6 +1427,10 @@ class PackagesInstallStrategy:
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_run_steps`'
             names, or a user-creating step is built without both ``params`` entries.
         """
+        if spec.elevation is not RunElevation.SUDO:
+            root_spec = spec.model_copy(update={"elevation": RunElevation.SUDO})
+            action = self.build_run_step(step_name, hosts, root_spec, params)
+            return action.model_copy(update={"as_root": False})
         if step_name == "rs_initiate":
             return self._rs_initiate(hosts, spec)
         if step_name == CREATE_ADMIN_USER_STEP:
@@ -1376,6 +1586,8 @@ class PackagesInstallStrategy:
         :raises ValueError: If ``step_name`` is not one of
             :meth:`plan_finalize_steps`' names.
         """
+        if step_name == "enable_auth" and spec.elevation is not RunElevation.SUDO:
+            return self._helper_enable_auth(spec, host)
         if step_name == "enable_auth":
             return self._enable_auth(spec, host)
         raise ValueError(
@@ -1479,6 +1691,8 @@ class PackagesInstallStrategy:
                 f"expected one of {list(builders)}"
             ) from None
         run_id = _require_run_id(spec, step_name)
+        if spec.elevation is not RunElevation.SUDO:
+            return self._build_helper_rollback_step(step_name, spec, run_id)
         return builder(spec, run_id)
 
     def is_retryable(self, step_name: str) -> bool:
@@ -1725,6 +1939,55 @@ def _remove_logs_step(log_path: str | None, run_id: str) -> StepAction:
     return _owned_step("\n".join(lines), run_id)
 
 
+def _helper_uninstall_body(
+    step_kind: UninstallStepKind,
+    operation_id: str,
+    data_path: str,
+    log_path: str | None,
+) -> str:
+    """Return the helper calls one uninstall host action makes.
+
+    The helper removes a file, package or folder only when its records show it
+    created it. A config or keyFile it did not write fails the step; a data or log
+    folder it did not create is reported and kept, so data is never removed by
+    anything but the helper's own records.
+
+    :param step_kind: Which coarse teardown step to build.
+    :param operation_id: The uninstall operation the calls are made for.
+    :param data_path: Where mongod stored its data.
+    :param log_path: Where mongod wrote its log, or ``None`` for a plan sealed
+        without it.
+    :return: The shell lines.
+    """
+    call, soft = helper_steps.call, helper_steps.soft_call
+    if step_kind is UninstallStepKind.UNINSTALL_STOP:
+        return "\n".join(
+            [
+                call(HelperGroup.SERVICE, "service.stop", operation_id),
+                call(HelperGroup.SERVICE, "service.disable", operation_id),
+            ]
+        )
+    lines = [
+        call(HelperGroup.REMOVE, "remove.config", operation_id),
+        call(HelperGroup.REMOVE, "remove.keyfile", operation_id),
+        call(HelperGroup.REMOVE, "remove.packages", operation_id),
+    ]
+    folders = [data_path]
+    if log_path:
+        folders.insert(0, posixpath.dirname(log_path))
+    for folder in folders:
+        removal = soft(
+            HelperGroup.REMOVE,
+            "remove.data",
+            operation_id,
+            f"uninstall_remove: {folder} was not created by the helper; kept",
+            path=folder,
+        )
+        lines.append(f"if [ -e {shlex.quote(folder)} ]; then\n{removal}\nfi")
+    lines.append(call(HelperGroup.REMOVE, "remove.marker", operation_id))
+    return "\n".join(lines)
+
+
 def build_uninstall_action(
     step_kind: UninstallStepKind,
     *,
@@ -1732,16 +1995,23 @@ def build_uninstall_action(
     os_: OperatingSystem,
     data_path: str,
     log_path: str | None = None,
+    elevation: RunElevation = RunElevation.SUDO,
+    operation_id: str | None = None,
 ) -> StepAction:
-    """Build one uninstall host action by reusing the install rollback builders.
+    """Build one uninstall host action.
 
+    Through ``sudo``, the action reuses the install rollback builders.
     ``UNINSTALL_STOP`` is the ``stop_service`` rollback step. ``UNINSTALL_REMOVE``
     composes the config, keyFile, package, log and data removals into one action, the
     data directory and the ownership marker removed last, so the whole teardown
     is one dispatch under one executor token and stays idempotent because each
     reused builder guards on the ownership marker.
 
-    Both actions open with :func:`_uninstall_marker_preflight`, which fails the step
+    Through the host's Operations helper, the action runs as the agent's account and
+    asks the helper for each removal, as :func:`_helper_uninstall_body` describes,
+    the ownership marker last.
+
+    Both routes open with :func:`_uninstall_marker_preflight`, which fails the step
     on a host whose marker now holds a different install rather than skipping it to
     success the way the reused builders do on their own.
 
@@ -1752,12 +2022,30 @@ def build_uninstall_action(
     :param data_path: Where mongod stored its data.
     :param log_path: Where mongod wrote its log, or ``None`` for a plan sealed
         without it, which still has the unit's own log files removed.
+    :param elevation: How the action reaches root: ``sudo``, or the host's helper.
+    :param operation_id: The uninstall operation the helper's calls are made for;
+        required with a helper elevation.
     :return: The host action.
-    :raises ValueError: When ``os_`` is not a supported OS.
+    :raises ValueError: When ``os_`` is not a supported OS, or a helper elevation
+        comes without ``operation_id``.
     """
+    preflight = _uninstall_marker_preflight(str(owner_run_id))
+    if elevation is not RunElevation.SUDO:
+        if operation_id is None:
+            raise ValueError("a helper-routed uninstall needs the operation id")
+        body = _helper_uninstall_body(step_kind, operation_id, data_path, log_path)
+        stop = step_kind is UninstallStepKind.UNINSTALL_STOP
+        return StepAction(
+            command=[
+                "sh",
+                "-c",
+                f"{helper_steps.preamble(elevation)}{preflight}{body}\n",
+            ],
+            timeout_s=120 if stop else 1500,
+            as_root=False,
+        )
     strategy = PackagesInstallStrategy()
     spec = _teardown_spec(owner_run_id, os_, data_path)
-    preflight = _uninstall_marker_preflight(str(owner_run_id))
     if step_kind is UninstallStepKind.UNINSTALL_STOP:
         action = strategy.build_rollback_step("stop_service", "", spec)
         return _shell_step(preflight + _shell_body(action), timeout_s=action.timeout_s)

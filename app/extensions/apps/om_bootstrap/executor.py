@@ -86,6 +86,8 @@ class ExecArtifactAdapter:
         URL, or ``None`` for a request-less caller.
     :param step_timeout_s: How long a submitted step may run before it is killed,
         or ``None`` for the default.
+    :param as_root: Whether a submitted step runs as root through ``sudo``, or as
+        the agent's own account calling the host's Operations helper.
     """
 
     def __init__(
@@ -95,11 +97,13 @@ class ExecArtifactAdapter:
         request: Request | None,
         *,
         step_timeout_s: int | None = None,
+        as_root: bool = True,
     ) -> None:
         self._session = session
         self._tasks_api = tasks_api
         self._request = request
         self._step_timeout_s = step_timeout_s
+        self._as_root = as_root
 
     async def submit(
         self, executor_token: str, target: ExecutorTarget, argv: list[str]
@@ -108,7 +112,7 @@ class ExecArtifactAdapter:
 
         Idempotent on ``executor_token``: a repeat returns the submission already
         recorded on the receipt and dispatches nothing. Otherwise the argv is
-        written as a root script named by the token, dispatched, and its Tasks
+        written as a script named by the token, dispatched, and its Tasks
         history id recorded onto the receipt as the submission id; a dispatch
         that fails removes the script before re-raising, so no executor downloads
         a script that will never run.
@@ -137,6 +141,7 @@ class ExecArtifactAdapter:
                 target.identifier,
                 token_script_filename(executor_token),
                 digest,
+                as_root=self._as_root,
             )
         except Exception:
             cleanup_token_script(executor_token)

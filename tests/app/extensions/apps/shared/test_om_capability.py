@@ -15,13 +15,18 @@
 
 """Test the capability probe: its script, its report parser, and the derived facts."""
 
+import json
+
 import pytest
 
 from app.extensions.apps.shared.om.capability import (
     build_capability_script,
     capability_facts,
     elevation_runs_anything,
+    OPERATIONS_HELPER_PATH,
     parse_capability_report,
+    permissions_summary,
+    PermissionsState,
 )
 from app.extensions.apps.shared.om.step_contract import AgentElevation
 
@@ -180,3 +185,78 @@ class TestElevationRunsAnything:
         :param runs_anything: Whether it runs a command needing no per-command grant.
         """
         assert elevation_runs_anything(elevation.value) is runs_anything
+
+
+class TestPermissions:
+    """Assert the helper's check answer is read strictly into ``agent.permissions``."""
+
+    _READY = {
+        "ok": True,
+        "check": {
+            "version": "0.1.0",
+            "account": "pmm-agent",
+            "elevation": "sudo",
+            "ceilings": {"mongodb-service": "host"},
+            "longest": {"mongodb-service": "720h"},
+            "path_roots": ["/var/lib/mongo"],
+            "helper_sha256": "ab" * 32,
+            "granted": ["mongodb-service"],
+            "grants": [
+                {
+                    "id": "ab12",
+                    "groups": ["mongodb-service"],
+                    "kind": "for",
+                    "created": "2026-12-21T12:00:00Z",
+                    "ends": "2026-12-21T16:00:00Z",
+                    "by": "root",
+                }
+            ],
+        },
+    }
+
+    def test_the_probe_asks_the_helper_when_installed(self) -> None:
+        """Ask the helper's check only when the helper is installed."""
+        script = build_capability_script(config_path="/c", keyfile_path="/k")
+        assert f"{OPERATIONS_HELPER_PATH} check </dev/null" in script
+        assert 'echo "permissions=absent"' in script
+
+    def test_a_ready_helper_reports_its_grants(self) -> None:
+        """Report the account's grants from a set-up helper."""
+        summary = permissions_summary(json.dumps(self._READY))
+        assert summary.state is PermissionsState.READY
+        assert summary.granted == ["mongodb-service"]
+        assert summary.grants[0].id == "ab12"
+        assert summary.grants[0].by == "root"
+        assert summary.longest == {"mongodb-service": "720h"}
+        assert summary.path_roots == ["/var/lib/mongo"]
+        assert summary.helper_sha256 == "ab" * 32
+
+    @pytest.mark.parametrize(
+        ("raw", "state"),
+        [
+            (None, PermissionsState.ABSENT),
+            ("absent", PermissionsState.ABSENT),
+            ("unanswered", PermissionsState.UNANSWERED),
+            ("{not json", PermissionsState.UNANSWERED),
+            (
+                '{"ok": false, "error": "caller uid 5 is not the service account"}',
+                PermissionsState.REFUSED,
+            ),
+            (
+                '{"ok": true, "check": {"version": "0.1.0", "policy_error": "missing"}}',
+                PermissionsState.NO_POLICY,
+            ),
+        ],
+    )
+    def test_anything_else_grants_nothing(
+        self, raw: str | None, state: PermissionsState
+    ) -> None:
+        """Read every other answer as granting nothing."""
+        summary = permissions_summary(raw)
+        assert summary.state is state
+        assert summary.granted == []
+
+    def test_the_fact_is_a_json_string(self) -> None:
+        """Carry the summary as a JSON string fact."""
+        facts = capability_facts(f"euid=1001\npermissions={json.dumps(self._READY)}\n")
+        assert json.loads(facts["agent.permissions"])["state"] == "ready"

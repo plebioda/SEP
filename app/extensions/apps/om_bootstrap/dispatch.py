@@ -76,6 +76,7 @@ from app.extensions.apps.om_bootstrap.strategy import StepAction
 from app.extensions.snippets.models.snippet import SnippetExecutionMeta
 
 __all__ = [
+    "ACCOUNT_INTERPRETER",
     "ARTIFACT_TYPE",
     "EXEC_ARTIFACT_TASK",
     "ROOT_INTERPRETER",
@@ -84,9 +85,11 @@ __all__ = [
     "cleanup_token_script",
     "dispatch_step",
     "post_step_script",
+    "step_script_filename",
     "step_scripts_dir",
     "token_script_filename",
     "write_argv_script",
+    "write_step_script",
 ]
 
 #: The pre-seeded system task that runs an artifact-downloaded script as root.
@@ -95,6 +98,9 @@ EXEC_ARTIFACT_TASK = "exec-artifact"
 #: literally starting with ``"sudo "`` (``app/tasks/db/seed.py``) — nothing else
 #: triggers it.
 ROOT_INTERPRETER = "sudo bash"
+#: The interpreter of a step that runs as the agent's own account, calling the
+#: host's Operations helper for its root work.
+ACCOUNT_INTERPRETER = "bash"
 #: The ``artifact_base_dirs`` discriminator ``om_bootstrap`` registers
 #: :func:`step_scripts_dir` under — see ``app.py``.
 ARTIFACT_TYPE = "om_bootstrap_step"
@@ -331,7 +337,9 @@ async def dispatch_step(
     step_name: str,
     action: StepAction,
 ) -> int:
-    """Dispatch one step's action to ``host``, as root, and return its task history id.
+    """Dispatch one step's action to ``host`` and return its task history id.
+
+    The step runs as root unless its action says it runs as the agent's account.
 
     Does **not** wait for the run to finish — see the module docstring. A caller
     polls ``GET /api/tasks/history/{id}`` for progress, the same generic endpoint
@@ -356,7 +364,9 @@ async def dispatch_step(
     filename = step_script_filename(run_id, host, step_name)
     _, digest = await write_step_script(run_id, host, step_name, action)
     try:
-        return await post_step_script(tasks_api, request, host, filename, digest)
+        return await post_step_script(
+            tasks_api, request, host, filename, digest, as_root=action.as_root
+        )
     except Exception:
         cleanup_step_script(run_id, host, step_name)
         raise
@@ -368,14 +378,18 @@ async def post_step_script(
     host: str,
     filename: str,
     digest: str,
+    *,
+    as_root: bool = True,
 ) -> int:
-    """Ask the Tasks API to run an already-written step script on ``host``, as root.
+    """Ask the Tasks API to run an already-written step script on ``host``.
 
     :param tasks_api: The Tasks API client.
     :param request: See :func:`dispatch_step`.
     :param host: The node name the script runs on.
     :param filename: The script's name in :func:`step_scripts_dir`.
     :param digest: The script's MD5 digest.
+    :param as_root: Whether the script runs as root through ``sudo``, or as the
+        agent's own account.
     :return: The dispatched run's task history id.
     :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
         history id.
@@ -385,7 +399,7 @@ async def post_step_script(
     )
     meta = SnippetExecutionMeta(
         target=host,
-        interpreter=ROOT_INTERPRETER,
+        interpreter=ROOT_INTERPRETER if as_root else ACCOUNT_INTERPRETER,
         snippet_source=snippet_source,
         snippet_filename=filename,
         md5_checksum=digest,

@@ -22,6 +22,8 @@ says neither.
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import aclosing
 
 from pydantic import ValidationError
 
@@ -69,6 +71,7 @@ async def read_step_logs(
     task_history_id: int,
     *,
     keep_whole: frozenset[tuple[str, str]] = frozenset(),
+    until: Callable[[dict[str, dict[str, str]]], bool] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Stream a finished run's logs, every step, and return them by step and stream.
 
@@ -85,25 +88,32 @@ async def read_step_logs(
     :param task_history_id: The run to read.
     :param keep_whole: The ``(step, stream)`` pairs to keep in full, such as a
         payload's ``stdout`` that is parsed rather than quoted.
+    :param until: Checked against the output read so far after each line; the read
+        stops once it says yes, without waiting for the streams to close.
     :return: The concatenated output, keyed by step and then by ``stdout`` or
         ``stderr``. A step or stream with no output is absent.
     """
     steps: dict[str, dict[str, str]] = defaultdict(lambda: defaultdict(str))
-    async for entry in tasks_api.stream(f"/history/{task_history_id}/logs/"):
-        if not entry:
-            continue
-        # Through the tasks API's own model, so a line of the wrong shape is skipped
-        # like any other noise rather than failing the read.
-        try:
-            log = TaskLog.model_validate_json(entry)
-        except ValidationError:
-            continue
-        step, stream = log.step, log.type.value
-        text = steps[step][stream] + (log.msg or "")
-        # Cut at twice the tail, so a stream of short lines is not copied per line.
-        if (step, stream) not in keep_whole and len(text) > 2 * STEP_LOG_TAIL:
-            text = text[-STEP_LOG_TAIL:]
-        steps[step][stream] = text
+    async with aclosing(
+        tasks_api.stream(f"/history/{task_history_id}/logs/")
+    ) as entries:
+        async for entry in entries:
+            if not entry:
+                continue
+            # Through the tasks API's own model, so a line of the wrong shape is skipped
+            # like any other noise rather than failing the read.
+            try:
+                log = TaskLog.model_validate_json(entry)
+            except ValidationError:
+                continue
+            step, stream = log.step, log.type.value
+            text = steps[step][stream] + (log.msg or "")
+            # Cut at twice the tail, so a stream of short lines is not copied per line.
+            if (step, stream) not in keep_whole and len(text) > 2 * STEP_LOG_TAIL:
+                text = text[-STEP_LOG_TAIL:]
+            steps[step][stream] = text
+            if until is not None and until(steps):
+                break
     return {
         step: {
             stream: text if (step, stream) in keep_whole else text[-STEP_LOG_TAIL:]

@@ -45,6 +45,7 @@ from app.extensions.apps.om_inventory.models import (
     ScanFailure,
     ScanProfile,
 )
+from app.extensions.apps.shared.om.capability import PERMISSIONS_FACT
 
 RUN_LEASE = timedelta(minutes=2)
 """How long a started run may go without a write before it is presumed dead."""
@@ -351,6 +352,21 @@ async def upsert_host(
     if executor is not None:
         host.observed = {**(host.observed or {}), "executor": executor}
     return host
+
+
+async def record_host_permissions(
+    session: AsyncSession, host: OmHost, permissions: str
+) -> None:
+    """Replace a host's ``agent.permissions`` fact, leaving its other facts as they are.
+
+    :param session: The database session; committed here.
+    :param host: The host.
+    :param permissions: The new ``agent.permissions`` value.
+    """
+    host.observed = {**(host.observed or {}), PERMISSIONS_FACT: permissions}
+    host.updated_at = utc_now()
+    session.add(host)
+    await session.commit()
 
 
 async def upsert_service(

@@ -27,6 +27,7 @@ mutating routes is asserted by inspection instead
 """
 
 from contextlib import nullcontext
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -35,7 +36,7 @@ import pytest
 from fastapi import FastAPI, HTTPException, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.api.deps import minimum_role_for
+from app.api.deps import minimum_role_for, SERVICE_PRINCIPAL
 from app.core.auth.models import UserRole
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.exceptions import HTTPGoneException, HTTPNotFoundException
@@ -60,12 +61,17 @@ from app.extensions.apps.om_bootstrap.strategies.packages import build_uninstall
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     OperatingSystem,
+    RunElevation,
     StepRecord,
     StepStatus,
     UninstallStepKind,
 )
 from app.extensions.apps.shared.om.dispatch import HostStepDispatch
-from app.extensions.apps.shared.om.step_contract import AgentElevation, StepResultKind
+from app.extensions.apps.shared.om.step_contract import (
+    AgentElevation,
+    StepPrivilege,
+    StepResultKind,
+)
 from app.extensions.deps import get_session
 from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
@@ -1860,6 +1866,58 @@ class TestDispatchOperationHostStep:
         assert "/srv/logs/mongod.log" in host_request.argv[2]
         assert host_request.params["log_path"] == "/srv/logs/mongod.log"
 
+    def test_a_helper_route_runs_the_step_as_the_account(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Build the helper's removals on a limited-sudo host and claim no root."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        body = _host_step_body(
+            step_kind=UninstallStepKind.UNINSTALL_REMOVE,
+            measured=AgentElevation.SUDO_LIMITED,
+        )
+        body["elevation"] = RunElevation.HELPER_SUDO.value
+        body["operation_id"] = "0b6c5c1e-5d1a-4f7e-9d7b-1b2c3d4e5f60"
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=body
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        host_request = dispatched.await_args.args[2]
+        assert host_request.contract.privilege is StepPrivilege.NONE
+        assert host_request.params["elevation"] == RunElevation.HELPER_SUDO.value
+        assert (
+            host_request.argv
+            == build_uninstall_action(
+                UninstallStepKind.UNINSTALL_REMOVE,
+                owner_run_id=_OWNER_RUN_ID,
+                os_=OperatingSystem.UBUNTU,
+                data_path="/var/lib/mongo",
+                elevation=RunElevation.HELPER_SUDO,
+                operation_id=body["operation_id"],
+            ).command
+        )
+
+    def test_a_helper_route_without_an_operation_is_rejected(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Reject a helper-routed step that names no operation for its calls."""
+        body = _host_step_body(
+            step_kind=UninstallStepKind.UNINSTALL_STOP,
+            measured=AgentElevation.SUDO_LIMITED,
+        )
+        body["elevation"] = RunElevation.HELPER_SOCKET.value
+
+        response = api_client(regular_user, session, _fake_tasks_api()).post(
+            f"{BASE}/host-steps", json=body
+        )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
 
 def _observing_tasks_api(
     *,
@@ -1953,3 +2011,207 @@ class TestObserveOperationHostStep:
 
         assert body["status"] == HostStepStatus.GONE.value
         assert body["detail"] is not None
+
+
+def _permission_body(**overrides: object) -> dict[str, object]:
+    """Build a permission-step request leaving a one-action plan."""
+    body: dict[str, object] = {
+        "kind": "request",
+        "target": "node02",
+        "elevation": "helper_sudo",
+        "operation_id": "op-1",
+        "plan": {
+            "code": "7Q4M-2KXD",
+            "operation_id": "op-1",
+            "operation_kind": "install",
+            "host": "node02",
+            "requested": "2026-12-21T12:00:00Z",
+            "expires": "2026-12-21T14:00:00Z",
+            "actions": [
+                {
+                    "action": "service.restart",
+                    "max": 2,
+                    "why": "start mongod, then restart it with authorization on",
+                }
+            ],
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def _plan_with_why(why: str) -> dict[str, object]:
+    """Build the default plan with another reason on its action."""
+    plan = dict(cast("dict[str, object]", _permission_body()["plan"]))
+    plan["actions"] = [{"action": "service.restart", "max": 2, "why": why}]
+    return plan
+
+
+class TestDispatchPermissionStep:
+    """Assert the permission-step route runs the account's script, never as root."""
+
+    def test_a_request_writes_the_plan_as_the_account(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Dispatch the plan-writing script through a plain shell."""
+        posted = AsyncMock(return_value=42)
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.post_step_script", posted
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/permission-steps", json=_permission_body()
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json() == {"submission_id": "42"}
+        assert posted.await_args.kwargs == {"as_root": False}
+        assert posted.await_args.args[2] == "node02"
+
+    @pytest.mark.parametrize(
+        ("overrides", "selector"),
+        [
+            (
+                {"operation_id": "op-1", "codes": ["7Q4M-2KXD"]},
+                {"operation_id": "op-1"},
+            ),
+            ({"grant_id": "a1f5f578533d4005"}, {"grant_id": "a1f5f578533d4005"}),
+            ({"drop_all": True}, {"all": True}),
+        ],
+    )
+    def test_a_drop_names_what_it_drops(
+        self,
+        regular_user: CasdoorUser,
+        session: AsyncSession,
+        overrides: dict[str, object],
+        selector: dict[str, object],
+    ) -> None:
+        """Pass an operation's, one grant's or every grant's drop to the helper."""
+        posted = AsyncMock(return_value=43)
+        body: dict[str, object] = {
+            "kind": "drop",
+            "target": "node02",
+            "elevation": "helper_socket",
+            **overrides,
+        }
+        with (
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.post_step_script", posted
+            ),
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.helper_steps.drop_script",
+                return_value="true\n",
+            ) as drop_script,
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/permission-steps", json=body
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert drop_script.call_args.args[1] == selector
+        assert drop_script.call_args.args[3] == regular_user.username
+        assert drop_script.call_args.kwargs == {"confirm_permanent": False}
+        assert posted.await_args.kwargs == {"as_root": False}
+
+    def test_pmms_own_drop_names_no_user(self, session: AsyncSession) -> None:
+        """Name no PMM user when the service principal drops an operation's grant."""
+        posted = AsyncMock(return_value=44)
+        body = {
+            "kind": "drop",
+            "target": "node02",
+            "elevation": "helper_sudo",
+            "operation_id": "op-1",
+        }
+        with (
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.post_step_script", posted
+            ),
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.helper_steps.drop_script",
+                return_value="true\n",
+            ) as drop_script,
+        ):
+            response = api_client(
+                cast("CasdoorUser", SERVICE_PRINCIPAL), session, _fake_tasks_api()
+            ).post(f"{BASE}/permission-steps", json=body)
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert drop_script.call_args.args[3] is None
+
+    def test_a_confirmed_drop_tells_the_helper(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Pass the user's confirmation that a drop may take a permanent grant."""
+        posted = AsyncMock(return_value=45)
+        body = {
+            "kind": "drop",
+            "target": "node02",
+            "elevation": "helper_sudo",
+            "drop_all": True,
+            "confirm_permanent": True,
+        }
+        with (
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.post_step_script", posted
+            ),
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.helper_steps.drop_script",
+                return_value="true\n",
+            ) as drop_script,
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/permission-steps", json=body
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert drop_script.call_args.kwargs == {"confirm_permanent": True}
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {"operation_id": "op-1", "drop_all": True},
+            {"grant_id": "a1f5f578533d4005", "drop_all": True},
+            {"grant_id": "a1f5f578533d4005", "codes": ["7Q4M-2KXD"]},
+            {"grant_id": "not-a-grant"},
+        ],
+    )
+    def test_a_drop_names_exactly_one_thing(
+        self,
+        regular_user: CasdoorUser,
+        session: AsyncSession,
+        overrides: dict[str, object],
+    ) -> None:
+        """Refuse a drop naming nothing, two selectors, stray codes, or a bad grant id."""
+        body: dict[str, object] = {
+            "kind": "drop",
+            "target": "node02",
+            "elevation": "helper_sudo",
+            **overrides,
+        }
+        response = api_client(regular_user, session, _fake_tasks_api()).post(
+            f"{BASE}/permission-steps", json=body
+        )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"plan": None},
+            {"elevation": "sudo"},
+            {"operation_id": "op-2"},
+            {"plan": _plan_with_why("restart\nmongod")},
+        ],
+    )
+    def test_an_inconsistent_request_is_refused(
+        self,
+        regular_user: CasdoorUser,
+        session: AsyncSession,
+        overrides: dict[str, object],
+    ) -> None:
+        """Refuse no plan, a sudo route, another operation's plan, or a control character."""
+        response = api_client(regular_user, session, _fake_tasks_api()).post(
+            f"{BASE}/permission-steps", json=_permission_body(**overrides)
+        )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT

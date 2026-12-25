@@ -53,7 +53,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 from fastapi import status as http_status
 from kombu.exceptions import KombuError
-from pydantic import ValidationError
+from pydantic import StringConstraints, ValidationError
 from sqlmodel import col
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -70,6 +70,7 @@ from app.core.exceptions import (
     HTTPUnprocessableEntityException,
 )
 from app.core.pagination import PaginatedResponse, PaginationDep
+from app.core.security import get_internal_token
 from app.core.settings_override.api import (
     apply_class_overrides,
     collect_class_setting_responses,
@@ -99,8 +100,10 @@ from app.extensions.apps.om_inventory.crud import (
     OmServiceManager,
     ProbeRunManager,
     recent_runs,
+    record_host_permissions,
     run_by_idempotency_key,
 )
+from app.extensions.apps.om_inventory.dispatch import read_permission_drop
 from app.extensions.apps.om_inventory.models import (
     EnabledWrite,
     HostResponse,
@@ -108,6 +111,8 @@ from app.extensions.apps.om_inventory.models import (
     ObservationSubjectKind,
     OmHost,
     OmService,
+    PermissionDropResult,
+    PermissionDropStatus,
     ProbeCounts,
     ProbeNode,
     ProbeRun,
@@ -122,7 +127,7 @@ from app.extensions.apps.om_inventory.models import (
 )
 from app.extensions.apps.om_inventory.schema import om_inventory_schema
 from app.extensions.apps.om_inventory.service import SWITCHED_OFF_DETAIL
-from app.extensions.deps import SessionDep
+from app.extensions.deps import SessionDep, TasksClient
 
 logger = logging.getLogger(__name__)
 
@@ -384,6 +389,43 @@ async def get_estate_host(node_id: str, session: SessionDep) -> HostResponse:
     if host is None:
         raise HTTPNotFoundException(detail=f"Host {node_id} not found")
     return _host_response(host, await list_services(session, node_id=node_id))
+
+
+@router.post("/hosts/{node_id}/permission-drops/{submission_id}")
+@require_minimum_role(UserRole.ADMIN)
+async def record_permission_drop(
+    node_id: str,
+    submission_id: Annotated[str, StringConstraints(pattern=r"^\d+$")],
+    session: SessionDep,
+    tasks_client: TasksClient,
+) -> PermissionDropResult:
+    """Record a host's permissions from the output of a drop step that ran on it.
+
+    pmm-managed polls this after a drop from the permissions page, so the page shows
+    the host's grants without waiting for a scan. A repeat records the same value.
+    The read authenticates with PMM Extensions' internal token rather than the
+    caller's, as om_bootstrap's step reads do.
+
+    :param node_id: PMM's node id.
+    :param submission_id: The drop step's task history id, as om_bootstrap returned it.
+    :param session: The database session.
+    :param tasks_client: The tasks API client.
+    :return: The drop's status, with the host's new ``agent.permissions`` value once
+        it is ``ok`` and recorded.
+    :raises HTTPNotFoundException: When OM holds no such host, or the tasks API no
+        such step.
+    :raises HTTPConflictException: When the step did not run on this host.
+    """
+    host = await get_host(session, node_id)
+    if host is None:
+        raise HTTPNotFoundException(detail=f"Host {node_id} not found")
+    with tasks_client.auth(get_internal_token()):
+        result = await read_permission_drop(
+            tasks_client, int(submission_id), host.executor_host
+        )
+    if result.status is PermissionDropStatus.OK and result.permissions is not None:
+        await record_host_permissions(session, host, result.permissions)
+    return result
 
 
 @router.get("/services")
