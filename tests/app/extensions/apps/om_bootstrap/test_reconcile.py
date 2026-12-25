@@ -568,6 +568,34 @@ class TestReconcileRun:
         cleanup.assert_called_once_with(str(run.id), "node00", "rs_initiate")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("logs_error", [None, OSError("gone")])
+    async def test_a_rollback_step_records_what_it_kept(
+        self, logs_error: Exception | None
+    ) -> None:
+        """Say what a rollback left on the host, and succeed when that cannot be read."""
+        run = self._run(
+            [StepRecord(name="pre_check", status=StepStatus.FAILED)],
+            rollback_steps=[
+                StepRecord(
+                    name="remove_data",
+                    status=StepStatus.RUNNING,
+                    task_history_id=TASK_HISTORY_ID,
+                )
+            ],
+        )
+        api = _tasks_api(
+            "success",
+            logs=[_log_line("stderr", "om-kept: /srv/log was there before\n")],
+            logs_error=logs_error,
+        )
+
+        await reconcile.reconcile_run(api, run)
+
+        step = parse_host_states(run)[0].rollback_steps[0]
+        assert step.status == StepStatus.SUCCEEDED
+        assert step.detail == (None if logs_error else "/srv/log was there before")
+
+    @pytest.mark.asyncio
     async def test_reconciles_rollback_steps_too(self) -> None:
         """Record a rollback dispatch's outcome in the host's rollback_steps."""
         run = self._run(

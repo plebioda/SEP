@@ -159,12 +159,12 @@ class TestForwardSteps:
         assert f"| {helper_steps.HELPER_PATH} run" in action.command[2]
 
 
-class TestRunAndFinalizeSteps:
-    """Assert run steps lose root and the auth switch goes through the helper."""
+class TestRunSteps:
+    """Assert run steps lose root."""
 
     def test_run_steps_keep_their_command_and_drop_root(self) -> None:
         """Keep a run step's command and run it as the account."""
-        params = {"username": "u", "password": "p"}
+        params = {"username": "u", "password": "p", "key_file_content": KEY}
         root = STRATEGY.build_run_step(
             "create_pmm_monitoring_user", ["node00"], _spec(RunElevation.SUDO), params
         )
@@ -173,15 +173,6 @@ class TestRunAndFinalizeSteps:
         )
         assert account.command == root.command
         assert account.as_root is False
-
-    def test_enable_auth_writes_the_config_then_restarts(self) -> None:
-        """Write the auth config through the helper, then restart mongod."""
-        action = STRATEGY.build_finalize_step("enable_auth", "node00", _spec())
-        assert [r["action"] for _, r in _requests(action)] == [
-            "config.write",
-            "service.restart",
-        ]
-        assert action.as_root is False
 
 
 class TestRollbackSteps:
@@ -352,14 +343,19 @@ class TestUninstallOnAHost:
         result = self._run(tmp_path, action)
 
         assert result.returncode == 0, result.stderr
-        assert f"{data} was not created by the helper; kept" in result.stderr
+        assert (
+            helper_steps.kept_notes(result.stderr)
+            == f"{tmp_path / 'no-logs'} was not created by the helper; "
+            f"{data} was not created by the helper"
+        )
         assert self._actions(host) == [
             "remove.config",
             "remove.keyfile",
             "remove.packages",
             "remove.data",
+            "remove.data",
             "remove.marker",
-        ], "a folder that is already gone is not asked for"
+        ], "a folder that is already gone is asked for, so its record goes too"
 
     def test_a_refused_file_removal_fails_the_step(
         self, tmp_path: Path, host: Path

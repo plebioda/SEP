@@ -185,10 +185,6 @@ MONGOD_READY_WAIT_S = 60
 #: command would otherwise hold the ping until the step's own timeout kills it.
 MONGOD_PING_TIMEOUT_S = 10
 
-#: How long ``enable_auth`` allows for writing the config and ``systemctl restart
-#: mongod``, in seconds, on top of the readiness wait that follows them.
-MONGOD_RESTART_ALLOWANCE_S = 60
-
 #: Minimum free space at ``spec.data_path`` ``pre_check`` requires, in bytes.
 #: 5 GiB — generous for phase-1's single-member/three-member replica sets, not a
 #: sized-for-production figure.
@@ -583,38 +579,48 @@ def _run_or_explain(command: str) -> str:
     )
 
 
-def _mongod_config(spec: BootstrapSpec, host: str, *, with_auth: bool) -> str:
-    """Render ``mongod.conf``'s contents, with or without the security block.
+def _mongod_config(spec: BootstrapSpec, host: str) -> str:
+    """Render ``mongod.conf``'s contents, with authorization on from the first start.
 
-    Shared by :meth:`PackagesInstallStrategy._configure_mongod` (``with_auth=False``,
-    always — see its own docstring for why) and
-    :meth:`PackagesInstallStrategy._enable_auth` (``with_auth=True``, turning it
-    on afterward): every other setting is identical between the two, so this is
-    the one place that has to stay in sync rather than two configs drifting
-    apart under maintenance.
+    ``enableLocalhostAuthBypass: false`` closes MongoDB's localhost exception, which
+    would otherwise let any local account create the first user. The run-level steps
+    log in with the keyFile instead - see :func:`_cluster_login`.
 
     :param spec: The host's bootstrap spec.
     :param host: The host this config is for, which decides its ``bindIp``: a
         member may name its own, and the run-level value applies to the rest.
-    :param with_auth: Whether to include ``security.authorization``/``keyFile``.
     :return: The full config file contents, including a trailing newline on the
         last section.
     """
-    security = (
-        f"security:\n  authorization: enabled\n  keyFile: {KEY_FILE_PATH}\n"
-        if with_auth
-        else ""
-    )
     member = spec.member_configs.get(host)
     bind_ip = _with_loopback((member.bind_ip if member else None) or spec.bind_ip)
     return (
         f"net:\n  bindIp: {_yaml_str(bind_ip)}\n  port: {spec.port}\n"
         f"storage:\n  dbPath: {_yaml_str(spec.data_path)}\n"
-        f"{security}"
+        f"security:\n  authorization: enabled\n  keyFile: {KEY_FILE_PATH}\n"
+        "setParameter:\n  enableLocalhostAuthBypass: false\n"
         f"replication:\n  replSetName: {_yaml_str(spec.replica_set_name)}\n"
         f"processManagement:\n  fork: true\n  pidFilePath: {_yaml_str(PID_FILE_PATH)}\n"
         f"systemLog:\n  destination: file\n  path: {_yaml_str(spec.log_path)}\n  logAppend: true\n"
     )
+
+
+def _cluster_login(step_name: str, params: dict[str, str] | None) -> str:
+    """Build the JS that logs a new set's mongosh in with the set's keyFile.
+
+    The members' own identity, ``__system``, is the only one that exists before the
+    first user does. Its password is the keyFile without whitespace, as mongod reads
+    the file. The JS carries a secret, so it belongs in :func:`_mongosh_file`.
+
+    :param step_name: The step being built, named in the missing-params error.
+    :param params: Must contain ``"key_file_content"``.
+    :return: One JS statement, ending with a semicolon and a space.
+    :raises ValueError: If ``params`` is missing ``"key_file_content"``.
+    """
+    if not params or "key_file_content" not in params:
+        raise ValueError(f"{step_name} requires params['key_file_content']")
+    key = json.dumps("".join(params["key_file_content"].split()))
+    return f"db.getSiblingDB('local').auth('__system', {key}); "
 
 
 def _mongosh_eval_command(js: str, port: int, *, timeout_s: int | None = None) -> str:
@@ -687,28 +693,6 @@ def _wait_for_mongod_max_s() -> int:
     return MONGOD_READY_WAIT_S + 2 * MONGOD_PING_TIMEOUT_S + 1
 
 
-def _mongosh_eval(js: str, port: int) -> StepAction:
-    """Build a ``StepAction`` running one ``mongosh --quiet --eval`` command.
-
-    Every caller runs before authorization is ever enabled (see
-    :meth:`PackagesInstallStrategy._configure_mongod`'s own docstring), so the
-    command works unauthenticated on the member it runs on and this never has
-    to route around MongoDB's localhost exception. ``enable_auth``
-    (:meth:`PackagesInstallStrategy._enable_auth`) is what turns authorization
-    on afterward, once ``create_pmm_monitoring_user`` has created the first
-    user.
-
-    ``create_pmm_monitoring_user`` deliberately does not use it: its write has
-    to reach the elected primary, which the member it runs on need not be, so
-    it goes through :func:`_mongosh_file` with a replica-set URI instead.
-
-    :param js: The JavaScript to evaluate.
-    :param port: The port mongod listens on.
-    :return: The step action.
-    """
-    return _shell_step(_mongosh_eval_command(js, port), timeout_s=60)
-
-
 def _replica_set_uri(hosts: list[str], spec: BootstrapSpec) -> str:
     """Build a connection string that resolves to whichever member is primary.
 
@@ -718,8 +702,7 @@ def _replica_set_uri(hosts: list[str], spec: BootstrapSpec) -> str:
     makes it *wait* for that primary to exist, which is the other half of the
     same problem - see :meth:`PackagesInstallStrategy._create_user`.
 
-    Unauthenticated on purpose, like every other mongosh call here: these steps
-    all run before ``enable_auth``.
+    It names no credentials: the script logs in itself, with :func:`_cluster_login`.
 
     :param hosts: Every member of the set.
     :param spec: The run's bootstrap spec; its port and replica set name are read.
@@ -1063,24 +1046,11 @@ class PackagesInstallStrategy:
         )
 
     def _configure_mongod(self, spec: BootstrapSpec, host: str) -> StepAction:
-        """Write ``mongod.conf`` enabling replication, with authorization left off.
+        """Write ``mongod.conf`` enabling replication and authorization.
 
-        Deliberately does **not** set ``security.authorization``/``keyFile`` here,
-        even though :data:`KEY_FILE_PATH` already exists on disk (planted by
-        ``distribute_keyfile``, immediately before this step): MongoDB's localhost
-        exception — the unauthenticated window a fresh member normally uses to
-        bootstrap its first user — is unreliable once a replica set already has
-        more than one member. Confirmed against a real multi-member run, not a
-        theoretical concern: 40 consecutive, freshly-connected ``createUser``
-        attempts all failed identically once the first one did, because the
-        exception closes *permanently* for that mongod's whole lifetime the
-        moment any privileged op on it fails once — not just for the one
-        connection that failed it. Retrying, waiting for a stable primary, or
-        avoiding mongosh's own extra connections none of it helped; the only
-        reliable fix is to never need the exception at all. So authorization
-        stays off through ``rs_initiate``/``create_pmm_monitoring_user``, and
-        :meth:`_enable_auth` — a finalize step, dispatched only once that user
-        already exists — turns it on afterward, per host.
+        Authorization and :data:`KEY_FILE_PATH`, planted by ``distribute_keyfile``
+        immediately before this step, are in force from mongod's first start with
+        this config, so no unauthenticated connection can ever change the member.
 
         Also creates ``spec.data_path``, owned by ``mongod``, rather than
         assuming the package's own post-install already did — confirmed
@@ -1140,7 +1110,7 @@ class PackagesInstallStrategy:
         :param host: The host being configured, which decides its ``bindIp``.
         :return: The step action.
         """
-        config = _mongod_config(spec, host, with_auth=False)
+        config = _mongod_config(spec, host)
         quoted_data_path = shlex.quote(spec.data_path)
         quoted_log_dir = shlex.quote(posixpath.dirname(spec.log_path))
         command = (
@@ -1255,9 +1225,7 @@ class PackagesInstallStrategy:
             digest, write = helper_steps.payload(params["key_file_content"])
             body = f"{write}\n{call(HelperGroup.CONFIG, 'keyfile.write', op, sha256=digest)}"
         elif step_name == "configure_mongod":
-            digest, write = helper_steps.payload(
-                _mongod_config(spec, host, with_auth=False)
-            )
+            digest, write = helper_steps.payload(_mongod_config(spec, host))
             body = "\n".join(
                 [
                     call(HelperGroup.CONFIG, "dirs.create", op, path=spec.data_path),
@@ -1287,29 +1255,6 @@ class PackagesInstallStrategy:
             )
         return _helper_action(spec, body, timeout_s=timeout_s)
 
-    def _helper_enable_auth(self, spec: BootstrapSpec, host: str) -> StepAction:
-        """Turn authorization on through the helper, as :meth:`_enable_auth` does as root.
-
-        :param spec: The host's bootstrap spec, routed through the helper.
-        :param host: The host being configured, which decides its ``bindIp``.
-        :return: The step action, not run as root.
-        """
-        op = _helper_operation_id(spec, "enable_auth")
-        digest, write = helper_steps.payload(_mongod_config(spec, host, with_auth=True))
-        body = "\n".join(
-            [
-                write,
-                helper_steps.call(
-                    HelperGroup.CONFIG, "config.write", op, sha256=digest
-                ),
-                helper_steps.call(HelperGroup.SERVICE, "service.restart", op),
-                _wait_for_mongod_command(spec.port),
-            ]
-        )
-        return _helper_action(
-            spec, body, timeout_s=MONGOD_RESTART_ALLOWANCE_S + _wait_for_mongod_max_s()
-        )
-
     def _build_helper_rollback_step(
         self, step_name: str, spec: BootstrapSpec, run_id: str
     ) -> StepAction:
@@ -1336,19 +1281,19 @@ class PackagesInstallStrategy:
                 HelperGroup.REMOVE,
                 "remove.config",
                 op,
-                f"remove_config: {CONFIG_PATH} was not written by this operation; kept",
+                f"{CONFIG_PATH} was not written by this operation",
             ),
             "remove_keyfile": soft(
                 HelperGroup.REMOVE,
                 "remove.keyfile",
                 op,
-                f"remove_keyfile: {KEY_FILE_PATH} was not written by this operation; kept",
+                f"{KEY_FILE_PATH} was not written by this operation",
             ),
             "purge_package": soft(
                 HelperGroup.REMOVE,
                 "remove.packages",
                 op,
-                "purge_package: this operation installed no packages; nothing removed",
+                "the packages were not installed by this operation",
             ),
             "remove_data": "\n".join(
                 [
@@ -1356,16 +1301,14 @@ class PackagesInstallStrategy:
                         HelperGroup.REMOVE,
                         "remove.data",
                         op,
-                        f"remove_data: {spec.data_path} was not created by this "
-                        "operation; kept",
+                        f"{spec.data_path} was not created by this operation",
                         path=spec.data_path,
                     ),
                     soft(
                         HelperGroup.REMOVE,
                         "remove.marker",
                         op,
-                        "remove_data: the install marker was not written by this "
-                        "operation; kept",
+                        "the install marker was not written by this operation",
                     ),
                 ]
             ),
@@ -1420,19 +1363,19 @@ class PackagesInstallStrategy:
             :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.build_run_step`'s
             own docstring for why index 0 is where this action actually runs.
         :param spec: The run's bootstrap spec.
-        :param params: ``{"username": ..., "password": ...}`` for
-            ``create_admin_user``, ``create_pmm_monitoring_user`` and
-            ``create_pmm_automation_user``; ignored by ``rs_initiate``.
+        :param params: ``{"key_file_content": ...}`` for every step, plus
+            ``{"username": ..., "password": ...}`` for ``create_admin_user``,
+            ``create_pmm_monitoring_user`` and ``create_pmm_automation_user``.
         :return: What the execution layer needs to run this step.
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_run_steps`'
-            names, or a user-creating step is built without both ``params`` entries.
+            names, or a step is built without its ``params`` entries.
         """
         if spec.elevation is not RunElevation.SUDO:
             root_spec = spec.model_copy(update={"elevation": RunElevation.SUDO})
             action = self.build_run_step(step_name, hosts, root_spec, params)
             return action.model_copy(update={"as_root": False})
         if step_name == "rs_initiate":
-            return self._rs_initiate(hosts, spec)
+            return self._rs_initiate(hosts, spec, params)
         if step_name == CREATE_ADMIN_USER_STEP:
             return self._create_user(step_name, hosts, spec, params, ADMIN_USER_ROLES)
         if step_name == "create_pmm_monitoring_user":
@@ -1448,7 +1391,9 @@ class PackagesInstallStrategy:
             f"expected one of {self.plan_run_steps(spec)}"
         )
 
-    def _rs_initiate(self, hosts: list[str], spec: BootstrapSpec) -> StepAction:
+    def _rs_initiate(
+        self, hosts: list[str], spec: BootstrapSpec, params: dict[str, str] | None
+    ) -> StepAction:
         """Initiate the replica set from its seed member (``hosts[0]``).
 
         Per-member priority/votes/hidden/delay come from ``spec.member_configs``,
@@ -1466,6 +1411,7 @@ class PackagesInstallStrategy:
 
         :param hosts: Every member, in run order; ``hosts[0]`` is the seed.
         :param spec: The run's bootstrap spec.
+        :param params: Must contain ``"key_file_content"``.
         :return: The step action.
         """
         members = []
@@ -1482,11 +1428,11 @@ class PackagesInstallStrategy:
                 entry["secondaryDelaySecs"] = member.delay_secs
             members.append(entry)
         config = {"_id": spec.replica_set_name, "members": members}
-        js = (
+        js = _cluster_login("rs_initiate", params) + (
             f"try {{ rs.initiate({json.dumps(config)}) }} "
             "catch (e) { if (e.codeName !== 'AlreadyInitialized') throw e }"
         )
-        return _mongosh_eval(js, spec.port)
+        return _mongosh_file(js, spec.port)
 
     def _create_user(
         self,
@@ -1537,11 +1483,11 @@ class PackagesInstallStrategy:
             runs, it just no longer has to be the primary.
         :param spec: The run's bootstrap spec; its port and replica set name are
             read.
-        :param params: Must contain ``"username"`` and ``"password"``.
+        :param params: Must contain ``"username"``, ``"password"`` and
+            ``"key_file_content"``.
         :param roles: The roles to grant.
         :return: The step action.
-        :raises ValueError: If ``params`` is missing ``"username"`` or
-            ``"password"``.
+        :raises ValueError: If ``params`` is missing one of them.
         """
         if not params or "username" not in params or "password" not in params:
             raise ValueError(
@@ -1555,84 +1501,38 @@ class PackagesInstallStrategy:
             f"roles: {json.dumps(roles)}"
             f"}})"
         )
-        js = f"if (!db.getSiblingDB('admin').getUser({username})) {{ {create} }}"
+        js = (
+            f"{_cluster_login(step_name, params)}"
+            f"if (!db.getSiblingDB('admin').getUser({username})) {{ {create} }}"
+        )
         return _mongosh_file(js, spec.port, uri=_replica_set_uri(hosts, spec))
 
     def plan_finalize_steps(self, spec: BootstrapSpec) -> list[str]:  # noqa: ARG002
-        """Return this strategy's fixed per-host finalize step names.
+        """Return no finalize step: a host is complete once the set has its users.
 
         :param spec: The host's bootstrap spec.
-        :return: Step names, in execution order.
+        :return: An empty list.
         """
-        return ["enable_auth"]
+        return []
 
     def build_finalize_step(
         self,
         step_name: str,
-        host: str,
-        spec: BootstrapSpec,
+        host: str,  # noqa: ARG002
+        spec: BootstrapSpec,  # noqa: ARG002
         params: dict[str, str] | None = None,  # noqa: ARG002
     ) -> StepAction:
-        """Build the action for one of :meth:`plan_finalize_steps`' names.
+        """Refuse every name, since :meth:`plan_finalize_steps` plans none.
 
-        :param step_name: One of :meth:`plan_finalize_steps`' names.
-        :param host: The node name being finalized. Used by ``enable_auth``, which
-            rewrites mongod.conf and therefore needs this member's ``bindIp``.
+        :param step_name: The step asked for.
+        :param host: The node name being finalized.
         :param spec: The host's bootstrap spec.
-        :param params: Unused — ``enable_auth`` needs no secret it doesn't
-            already have on disk (:data:`KEY_FILE_PATH`, planted by
-            ``distribute_keyfile``).
-        :return: What the execution layer needs to run this step.
-        :raises ValueError: If ``step_name`` is not one of
-            :meth:`plan_finalize_steps`' names.
+        :param params: Per-dispatch values.
+        :return: Never returns.
+        :raises ValueError: Always.
         """
-        if step_name == "enable_auth" and spec.elevation is not RunElevation.SUDO:
-            return self._helper_enable_auth(spec, host)
-        if step_name == "enable_auth":
-            return self._enable_auth(spec, host)
         raise ValueError(
-            f"{step_name!r} is not a PackagesInstallStrategy finalize step; "
-            f"expected one of {self.plan_finalize_steps(spec)}"
-        )
-
-    def _enable_auth(self, spec: BootstrapSpec, host: str) -> StepAction:
-        """Turn MongoDB authorization on, now that the first user exists.
-
-        Rewrites the *same* :data:`CONFIG_PATH` :meth:`_configure_mongod` wrote,
-        adding exactly the ``security`` block that method left out — see its own
-        docstring for why authorization has to stay off until now. Restarts
-        ``mongod`` to pick the new config up: unlike ``processManagement.fork``
-        or ``systemLog.path``, ``security.authorization`` cannot be changed on a
-        running server, only at startup.
-
-        A plain ``restart`` rather than ``stop`` then ``start``: systemd runs
-        them as one unit transaction either way, and a two-step version would
-        leave a window (however short) where ``mongod`` isn't running at all if
-        something between the two commands failed.
-
-        Joins the write, the restart, and a readiness wait with ``&&``, not a
-        bare newline: ``systemctl restart`` reports success before mongod has
-        accepted the new config (see :data:`MONGOD_READY_WAIT_S`) — a config
-        write that failed (read-only filesystem, full disk) would otherwise
-        still restart mongod on the *old*, auth-less config, and the step would
-        report SUCCEEDED with authorization still off. The wait pings with the
-        same unauthenticated ``ping`` ``verify`` uses: MongoDB answers it
-        without credentials even with ``security.authorization: enabled``, so
-        this proves mongod actually came back up on the new config rather than
-        starting and then exiting. A wait rather than one ping, because on PSMDB
-        8.0 the restart returns before mongod listens.
-
-        :param spec: The host's bootstrap spec.
-        :param host: The host being configured, which decides its ``bindIp``.
-        :return: The step action.
-        """
-        config = _mongod_config(spec, host, with_auth=True)
-        command = (
-            f"cat > {CONFIG_PATH} <<'MONGOD_CONF' && systemctl restart {MONGOD_UNIT} "
-            f"&& {_wait_for_mongod_command(spec.port)}\n{config}MONGOD_CONF\n"
-        )
-        return _shell_step(
-            command, timeout_s=MONGOD_RESTART_ALLOWANCE_S + _wait_for_mongod_max_s()
+            f"{step_name!r} is not a PackagesInstallStrategy finalize step; it has none"
         )
 
     def plan_rollback_steps(self, spec: BootstrapSpec) -> list[str]:  # noqa: ARG002
@@ -1980,10 +1880,10 @@ def _helper_uninstall_body(
             HelperGroup.REMOVE,
             "remove.data",
             operation_id,
-            f"uninstall_remove: {folder} was not created by the helper; kept",
+            f"{folder} was not created by the helper",
             path=folder,
         )
-        lines.append(f"if [ -e {shlex.quote(folder)} ]; then\n{removal}\nfi")
+        lines.append(removal)
     lines.append(call(HelperGroup.REMOVE, "remove.marker", operation_id))
     return "\n".join(lines)
 

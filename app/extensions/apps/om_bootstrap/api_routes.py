@@ -92,7 +92,7 @@ from app.extensions.apps.om_bootstrap.persistence import (
     to_strategy_install_method,
     to_strategy_os,
 )
-from app.extensions.apps.om_bootstrap.reconcile import reconcile_run
+from app.extensions.apps.om_bootstrap.reconcile import reconcile_run, step_kept_detail
 from app.extensions.apps.om_bootstrap.releases import (
     supported_operating_system,
     SUPPORTED_OPERATING_SYSTEMS,
@@ -369,7 +369,8 @@ class HostStepObservation(BaseModel):
 
     :param status: The step's observed lifecycle status.
     :param detail: A bounded, redacted account of a terminal status, or ``None``
-        while the step is still in flight or succeeded. Never a raw stream.
+        while the step is still in flight. On success, what the step kept on the
+        host, or ``None`` when it kept nothing. Never a raw stream.
     :param task_history_id: The Tasks history id backing the step, or ``None``.
     """
 
@@ -1658,4 +1659,8 @@ async def observe_operation_host_step(
     adapter = ExecArtifactAdapter(session, tasks_client, request)
     with tasks_client.auth(get_internal_token()):
         observation = await adapter.observe(submission_id)
-    return _to_host_step_observation(observation)
+        observed = _to_host_step_observation(observation)
+        if observed.status is HostStepStatus.OK and observed.task_history_id:
+            kept = await step_kept_detail(tasks_client, observed.task_history_id)
+            return observed.model_copy(update={"detail": kept})
+    return observed

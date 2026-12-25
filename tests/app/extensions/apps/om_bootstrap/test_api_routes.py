@@ -26,8 +26,10 @@ mutating routes is asserted by inspection instead
 (``TestAdminGateIsRegistered``).
 """
 
-from contextlib import nullcontext
-from typing import cast
+import json
+from collections.abc import AsyncIterator
+from contextlib import AbstractContextManager, nullcontext
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -57,11 +59,15 @@ from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import dump_host_states
 from app.extensions.apps.om_bootstrap.releases import SUPPORTED_OPERATING_SYSTEMS
-from app.extensions.apps.om_bootstrap.strategies.packages import build_uninstall_action
+from app.extensions.apps.om_bootstrap.strategies.packages import (
+    build_uninstall_action,
+    PackagesInstallStrategy,
+)
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     OperatingSystem,
     RunElevation,
+    StepAction,
     StepRecord,
     StepStatus,
     UninstallStepKind,
@@ -78,6 +84,15 @@ from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 
 FAKE_TASK_HISTORY_ID = 7
+
+
+def _a_strategy_with_a_finalize_step() -> AbstractContextManager[MagicMock]:
+    """Let the packages strategy, which plans no finalize step, build one."""
+    return patch.object(
+        PackagesInstallStrategy,
+        "build_finalize_step",
+        return_value=StepAction(command=["true"], timeout_s=1),
+    )
 
 
 def _fake_tasks_api() -> MagicMock:
@@ -189,8 +204,7 @@ class TestTriggerRun:
         for host in body["hosts"]:
             assert host["steps"]
             assert all(step["status"] == "pending" for step in host["steps"])
-            assert host["finalize_steps"]
-            assert all(step["status"] == "pending" for step in host["finalize_steps"])
+            assert host["finalize_steps"] == []
             # As the strategy answered: pre_check fails the same way twice.
             assert {step["name"]: step["retryable"] for step in host["steps"]}[
                 "pre_check"
@@ -1146,7 +1160,8 @@ class TestDispatchRunRunStep:
             ),
         ):
             response = api_client(regular_user, session, _fake_tasks_api()).post(
-                f"{BASE}/runs/{run.id}/run-steps/rs_initiate:dispatch"
+                f"{BASE}/runs/{run.id}/run-steps/rs_initiate:dispatch",
+                json={"params": {"key_file_content": "test-keyfile"}},
             )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
@@ -1190,7 +1205,13 @@ class TestDispatchRunRunStep:
         ):
             response = api_client(regular_user, session, _fake_tasks_api()).post(
                 f"{BASE}/runs/{run.id}/run-steps/create_admin_user:dispatch",
-                json={"params": {"username": "dba", "password": "chosen-secret"}},
+                json={
+                    "params": {
+                        "username": "dba",
+                        "password": "chosen-secret",
+                        "key_file_content": "test-keyfile",
+                    }
+                },
             )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
@@ -1347,7 +1368,7 @@ class TestDispatchRollbackStep:
 
 
 class TestDispatchFinalizeStep:
-    """Assert POST .../finalize/{name}:dispatch validates and dispatches enable_auth."""
+    """Assert POST .../finalize/{name}:dispatch validates and dispatches a planned step."""
 
     async def _seed_run(self, session: AsyncSession) -> BootstrapRun:
         return await BootstrapRunManager.save(
@@ -1360,7 +1381,7 @@ class TestDispatchFinalizeStep:
                             steps=[
                                 StepRecord(name="verify", status=StepStatus.SUCCEEDED)
                             ],
-                            finalize_steps=[StepRecord(name="enable_auth")],
+                            finalize_steps=[StepRecord(name="a_finalize_step")],
                         )
                     ]
                 ),
@@ -1374,12 +1395,15 @@ class TestDispatchFinalizeStep:
         """Dispatch a pending finalize step, marking it running with its task id."""
         run = await self._seed_run(session)
 
-        with patch(
-            "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
-            AsyncMock(return_value=FAKE_TASK_HISTORY_ID),
+        with (
+            _a_strategy_with_a_finalize_step(),
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
+                AsyncMock(return_value=FAKE_TASK_HISTORY_ID),
+            ),
         ):
             response = api_client(regular_user, session, _fake_tasks_api()).post(
-                f"{BASE}/runs/{run.id}/hosts/node00/finalize/enable_auth:dispatch"
+                f"{BASE}/runs/{run.id}/hosts/node00/finalize/a_finalize_step:dispatch"
             )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
@@ -1408,7 +1432,7 @@ class TestDispatchFinalizeStep:
         run = await self._seed_run(session)
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/hosts/node99/finalize/enable_auth:dispatch"
+            f"{BASE}/runs/{run.id}/hosts/node99/finalize/a_finalize_step:dispatch"
         )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
@@ -1430,7 +1454,7 @@ class TestDispatchFinalizeStep:
                             ],
                             finalize_steps=[
                                 StepRecord(
-                                    name="enable_auth",
+                                    name="a_finalize_step",
                                     status=StepStatus.RUNNING,
                                     task_history_id=FAKE_TASK_HISTORY_ID,
                                 )
@@ -1442,7 +1466,7 @@ class TestDispatchFinalizeStep:
         )
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/hosts/node00/finalize/enable_auth:dispatch"
+            f"{BASE}/runs/{run.id}/hosts/node00/finalize/a_finalize_step:dispatch"
         )
 
         assert response.status_code == status.HTTP_409_CONFLICT
@@ -1535,8 +1559,12 @@ class TestWritingRoutesLockTheRun:
             ("get", "", None),
             ("post", "/hosts/node00/steps/pre_check:dispatch", None),
             ("post", "/hosts/node00/rollback/stop_service:dispatch", None),
-            ("post", "/run-steps/rs_initiate:dispatch", None),
-            ("post", "/hosts/node00/finalize/enable_auth:dispatch", None),
+            (
+                "post",
+                "/run-steps/rs_initiate:dispatch",
+                {"params": {"key_file_content": "test-keyfile"}},
+            ),
+            ("post", "/hosts/node00/finalize/a_finalize_step:dispatch", None),
             ("post", ":finish", {"status": "failed"}),
             ("post", ":cancel", None),
         ],
@@ -1547,7 +1575,7 @@ class TestWritingRoutesLockTheRun:
         session: AsyncSession,
         method: str,
         path: str,
-        body: dict[str, str] | None,
+        body: dict[str, Any] | None,
     ) -> None:
         """Lock the row, so two concurrent writes cannot race and lose one.
 
@@ -1563,7 +1591,7 @@ class TestWritingRoutesLockTheRun:
                             host="node00",
                             steps=[StepRecord(name="pre_check")],
                             rollback_steps=[StepRecord(name="stop_service")],
-                            finalize_steps=[StepRecord(name="enable_auth")],
+                            finalize_steps=[StepRecord(name="a_finalize_step")],
                         )
                     ]
                 ),
@@ -1575,6 +1603,7 @@ class TestWritingRoutesLockTheRun:
         get_run = AsyncMock(return_value=run)
 
         with (
+            _a_strategy_with_a_finalize_step(),
             patch.object(BootstrapRunManager, "get_run", get_run),
             patch(
                 "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
@@ -1969,12 +1998,14 @@ def _observing_tasks_api(
     status: str | None = None,
     failure_reason: str | None = None,
     error: Exception | None = None,
+    logs: tuple[str, ...] = (),
 ) -> MagicMock:
     """Build a Tasks API stand-in whose history read returns a status or raises.
 
     :param status: The history status to answer with.
     :param failure_reason: The failure reason to answer with.
     :param error: An exception the history read raises instead.
+    :param logs: The log lines the step wrote.
     :return: The client.
     """
     client = _fake_tasks_api()
@@ -1984,6 +2015,12 @@ def _observing_tasks_api(
         client.get = AsyncMock(
             return_value={"status": status, "failure_reason": failure_reason}
         )
+
+    async def stream(_path: str) -> AsyncIterator[str]:
+        for line in logs:
+            yield line
+
+    client.stream = stream
     return client
 
 
@@ -2028,6 +2065,25 @@ class TestObserveOperationHostStep:
         )
 
         assert body["status"] == HostStepStatus.OK.value
+
+    def test_a_succeeded_step_reports_what_it_kept(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Carry what a removal left on the host as the detail of its success."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(
+                status=TaskHistoryStatusEnum.SUCCESS.value,
+                logs=tuple(
+                    json.dumps({"step": "run-script", "type": "stderr", "msg": msg})
+                    for msg in ("removing\n", "om-kept: /srv/log was there before\n")
+                ),
+            ),
+        )
+
+        assert body["status"] == HostStepStatus.OK.value
+        assert body["detail"] == "/srv/log was there before"
 
     def test_a_failed_step_reads_failed_with_its_reason(
         self, regular_user: CasdoorUser, session: AsyncSession

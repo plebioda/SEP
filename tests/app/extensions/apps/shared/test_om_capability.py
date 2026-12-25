@@ -214,6 +214,31 @@ class TestPermissions:
         },
     }
 
+    def test_the_history_and_an_unrecorded_install_are_carried(self) -> None:
+        """Carry the audit history and the unrecorded install through to the fact."""
+        check = {
+            **self._READY["check"],
+            "unrecorded": True,
+            "history": [
+                {
+                    "time": "2026-12-21T12:05:00Z",
+                    "event": "use",
+                    "by": "pmm-agent",
+                    "grant_id": "ab12",
+                    "operation_id": "op-1",
+                    "count": 7,
+                    "failed": 1,
+                }
+            ],
+        }
+        fact = json.loads(
+            permissions_summary(
+                json.dumps({"ok": True, "check": check})
+            ).model_dump_json(exclude_defaults=True)
+        )
+        assert fact["unrecorded"] is True
+        assert fact["history"] == check["history"]
+
     def test_the_probe_asks_the_helper_when_installed(self) -> None:
         """Ask the helper's check only when the helper is installed."""
         script = build_capability_script(config_path="/c", keyfile_path="/k")

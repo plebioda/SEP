@@ -39,12 +39,14 @@ from app.extensions.apps.shared.om.capability import (
 
 __all__ = [
     "HELPER_PATH",
+    "KEPT_PREFIX",
     "PAYLOAD_DIR",
     "PMM_USER_MAX_LENGTH",
     "REQUEST_DIR",
     "HelperGroup",
     "call",
     "drop_script",
+    "kept_notes",
     "payload",
     "preamble",
     "request_script",
@@ -61,6 +63,8 @@ PAYLOAD_DIR = "/var/spool/pmm-operations/agent/payloads"
 REQUEST_DIR = "/var/spool/pmm-operations/agent/requests"
 #: The helper's exit code for a request it refused.
 EXIT_REFUSED = 77
+#: Starts the line a step prints for something it left on the host.
+KEPT_PREFIX = "om-kept: "
 
 
 class HelperGroup(StrEnum):
@@ -132,15 +136,30 @@ def soft_call(
     :param group: The group the action belongs to.
     :param action: The helper action.
     :param operation_id: The operation the action belongs to.
-    :param note: What the step says on stderr when the helper refuses.
+    :param note: What the step says it kept when the helper refuses, which
+        :func:`kept_notes` reads back.
     :param args: The action's values.
     :return: The shell lines.
     """
     return (
         f"rc=0; {call(group, action, operation_id, **args)} || rc=$?\n"
-        f'case "$rc" in 0) ;; {EXIT_REFUSED}) echo {shlex.quote(note)} >&2 ;; '
+        f'case "$rc" in 0) ;; {EXIT_REFUSED}) echo {shlex.quote(KEPT_PREFIX + note)} >&2 ;; '
         '*) exit "$rc" ;; esac'
     )
+
+
+def kept_notes(stderr: str) -> str | None:
+    """Return what a finished step said it left on the host.
+
+    :param stderr: The step's error stream, or the end of it.
+    :return: The notes :func:`soft_call` printed, joined, or ``None`` without any.
+    """
+    notes = [
+        line.removeprefix(KEPT_PREFIX)
+        for line in stderr.splitlines()
+        if line.startswith(KEPT_PREFIX)
+    ]
+    return "; ".join(notes) or None
 
 
 def payload(content: str) -> tuple[str, str]:

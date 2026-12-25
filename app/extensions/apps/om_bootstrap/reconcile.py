@@ -80,6 +80,7 @@ from app.extensions.apps.om_bootstrap.persistence import (
     parse_host_states,
     parse_run_steps,
 )
+from app.extensions.apps.om_bootstrap.strategies.helper_steps import kept_notes
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     StepRecord,
@@ -92,7 +93,7 @@ from app.extensions.apps.shared.om.task_failure import (
 from app.tasks.execution.executors.nomad.steps import NomadStep
 from app.tasks.models import TaskHistoryStatusEnum
 
-__all__ = ["reconcile_run", "reconcile_step"]
+__all__ = ["reconcile_run", "reconcile_step", "step_kept_detail"]
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,9 @@ _XARGS_ANY_FAILURE = re.compile(
 )
 
 
-async def reconcile_step(tasks_api: RemoteAPI, step: StepRecord) -> StepRecord:
+async def reconcile_step(
+    tasks_api: RemoteAPI, step: StepRecord, *, removes: bool = False
+) -> StepRecord:
     """Check one step's dispatch and translate it if it reached a terminal status.
 
     A no-op, returning ``step`` unchanged, for a step that is not
@@ -138,6 +141,8 @@ async def reconcile_step(tasks_api: RemoteAPI, step: StepRecord) -> StepRecord:
 
     :param tasks_api: The Tasks API client.
     :param step: The step to check.
+    :param removes: Whether the step removes things, so its success is worth
+        asking what it kept.
     :return: ``step`` itself when nothing changed, or a new
         :class:`~app.extensions.apps.om_bootstrap.strategy.StepRecord` reflecting the
         dispatch's terminal status, or ``failed`` when its ``TaskHistory``
@@ -176,8 +181,15 @@ async def reconcile_step(tasks_api: RemoteAPI, step: StepRecord) -> StepRecord:
     if task_status in _IN_FLIGHT_STATUS_VALUES:
         return step
     if task_status == TaskHistoryStatusEnum.SUCCESS.value:
+        kept = (
+            await step_kept_detail(tasks_api, step.task_history_id) if removes else None
+        )
         return step.model_copy(
-            update={"status": StepStatus.SUCCEEDED, "finished_at": utc_now()}
+            update={
+                "status": StepStatus.SUCCEEDED,
+                "finished_at": utc_now(),
+                "detail": kept,
+            }
         )
     failure_reason = as_json_object(payload).get("failure_reason")
     if failure_reason is not None and not isinstance(failure_reason, str):
@@ -191,6 +203,27 @@ async def reconcile_step(tasks_api: RemoteAPI, step: StepRecord) -> StepRecord:
     return step.model_copy(
         update={"status": StepStatus.FAILED, "finished_at": utc_now(), "detail": detail}
     )
+
+
+async def step_kept_detail(tasks_api: RemoteAPI, task_history_id: int) -> str | None:
+    """Say what a succeeded removal step left on its host, if it said so.
+
+    Best-effort: a step whose logs cannot be read has still succeeded.
+
+    :param tasks_api: The Tasks API client.
+    :param task_history_id: The step's dispatch.
+    :return: What was kept and why, or ``None`` when nothing was reported.
+    """
+    try:
+        logs = await asyncio.wait_for(
+            read_step_logs(tasks_api, task_history_id), LOG_READ_TIMEOUT_S
+        )
+    except HTTPException, aiohttp.ClientError, OSError:
+        logger.warning(
+            "Could not read what task history %s kept", task_history_id, exc_info=True
+        )
+        return None
+    return kept_notes(logs.get(NomadStep.RUN_SCRIPT, {}).get("stderr", ""))
 
 
 async def _failure_detail(
@@ -305,7 +338,13 @@ async def _reconcile_step_list_per_host(
     """
     results = await asyncio.gather(
         *(
-            _reconcile_step_list(tasks_api, run, state.host, step_list)
+            _reconcile_step_list(
+                tasks_api,
+                run,
+                state.host,
+                step_list,
+                removes=step_list is state.rollback_steps,
+            )
             for state in states
             for step_list in (state.steps, state.rollback_steps, state.finalize_steps)
         )
@@ -318,6 +357,8 @@ async def _reconcile_step_list(
     run: BootstrapRun,
     host: str | None,
     steps: list[StepRecord],
+    *,
+    removes: bool = False,
 ) -> bool:
     """Reconcile one flat list of steps against their dispatches, in place.
 
@@ -332,10 +373,11 @@ async def _reconcile_step_list(
         run — see :func:`reconcile_run`'s ``seed_host``), in which case cleanup
         is skipped rather than guessing a name.
     :param steps: The steps to reconcile, mutated in place.
+    :param removes: Whether these are steps that remove things.
     :return: Whether anything changed.
     """
     reconciled_steps = await asyncio.gather(
-        *(reconcile_step(tasks_api, step) for step in steps)
+        *(reconcile_step(tasks_api, step, removes=removes) for step in steps)
     )
     changed = False
     for index, (step, reconciled) in enumerate(

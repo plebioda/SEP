@@ -399,18 +399,10 @@ class InstallStrategy(Protocol):
       succeeded.
     - **Finalize** (:meth:`plan_finalize_steps`/:meth:`build_finalize_step`):
       per-host work that has to happen *after* run-level coordination has
-      already succeeded, not before — enabling MongoDB authorization is the
-      motivating case: creating the first user reliably requires authorization
-      to still be *off* everywhere at the time, because MongoDB's localhost
-      exception is unreliable once a replica set already has more than one
-      member (confirmed against a real multi-member run, not a theoretical
-      concern — once any privileged op on it fails once, the exception closes
-      permanently for that mongod's whole lifetime, not just for one
-      connection). So ``configure_mongod`` never enables authorization, and each
-      host only turns it on for itself once ``create_pmm_monitoring_user`` has
-      actually succeeded. The stepper dispatches these once every run-level step
-      has succeeded — the same per-host shape as :meth:`plan_steps`, just
-      running after run-level steps instead of before them.
+      already succeeded, not before. The stepper dispatches these once every
+      run-level step has succeeded — the same per-host shape as
+      :meth:`plan_steps`, just running after run-level steps instead of before
+      them. A strategy with none plans an empty list.
     - **Rollback** (:meth:`plan_rollback_steps`/:meth:`build_rollback_step`):
       one host's teardown, planned up front alongside its forward steps so a
       fresh run already shows what rolling back would do (the decided

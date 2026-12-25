@@ -34,7 +34,6 @@ import yaml
 from app.extensions.apps.om_bootstrap.dispatch import build_step_script
 from app.extensions.apps.om_bootstrap.strategies import packages
 from app.extensions.apps.om_bootstrap.strategies.packages import (
-    _mongosh_eval_command,
     _with_loopback,
     build_uninstall_action,
     CONFIG_PATH,
@@ -105,14 +104,19 @@ RUN_STEP_NAMES = PackagesInstallStrategy().plan_run_steps(_spec(OperatingSystem.
 ROLLBACK_STEP_NAMES = PackagesInstallStrategy().plan_rollback_steps(
     _spec(OperatingSystem.UBUNTU)
 )
-FINALIZE_STEP_NAMES = PackagesInstallStrategy().plan_finalize_steps(
-    _spec(OperatingSystem.UBUNTU)
-)
 
 #: Every per-host step's own required ``params``, so a single parametrized test
 #: can build every step without hand-listing which ones need what.
 _STEP_PARAMS: dict[str, dict[str, str]] = {
     "distribute_keyfile": {"key_file_content": "test-keyfile-content"},
+}
+
+#: What every run-level step logs in with, and what a user-creating one adds to it.
+_LOGIN_PARAMS = {"key_file_content": "test-keyfile\ncontent\n"}
+_USER_PARAMS = {
+    **_LOGIN_PARAMS,
+    "username": "pmm_monitor",
+    "password": "generated-secret",
 }
 
 _SH = shutil.which("sh") or "/bin/sh"
@@ -564,23 +568,17 @@ class TestBuildStep:
         command = " ".join(action.command)
         assert 'path: "/var/log/mongodb/mongod.log"' in command
 
-    def test_configure_mongod_leaves_authorization_off(self) -> None:
-        """Leave authorization off until the first user already exists.
-
-        MongoDB's localhost exception is unreliable once a replica set already
-        has more than one member — confirmed against a real run where every
-        createUser attempt failed identically once the first one did.
-        enable_auth (a finalize step) turns authorization on afterward, once
-        create_pmm_monitoring_user has actually succeeded.
-        """
+    def test_configure_mongod_turns_authorization_on_from_the_first_start(self) -> None:
+        """Leave no start on which an unauthenticated connection can change mongod."""
         action = PackagesInstallStrategy().build_step(
             "configure_mongod", "node00", _spec(OperatingSystem.UBUNTU)
         )
 
         command = " ".join(action.command)
         assert "replSetName" in command
-        assert "authorization" not in command
-        assert "keyFile" not in command
+        assert "authorization: enabled" in command
+        assert f"keyFile: {KEY_FILE_PATH}" in command
+        assert "enableLocalhostAuthBypass: false" in command
 
     def test_start_service_restarts_rather_than_enable_now(self) -> None:
         """Force a restart, since install_package may have started mongod already.
@@ -1001,7 +999,10 @@ class TestBuildRunStep:
     def test_rs_initiate_names_every_host_as_a_member(self) -> None:
         """Name every host in the run as an rs.initiate() member, not just the seed."""
         action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00", "node01", "node02"], _spec(OperatingSystem.UBUNTU)
+            "rs_initiate",
+            ["node00", "node01", "node02"],
+            _spec(OperatingSystem.UBUNTU),
+            _LOGIN_PARAMS,
         )
 
         command = " ".join(action.command)
@@ -1013,7 +1014,7 @@ class TestBuildRunStep:
     def test_rs_initiate_defaults_a_host_with_no_member_config(self) -> None:
         """Give a host missing from spec.member_configs MongoDB's own defaults."""
         action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00"], _spec(OperatingSystem.UBUNTU)
+            "rs_initiate", ["node00"], _spec(OperatingSystem.UBUNTU), _LOGIN_PARAMS
         )
 
         config = _rs_initiate_config(action)
@@ -1036,7 +1037,7 @@ class TestBuildRunStep:
         )
 
         action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00", "node01"], spec
+            "rs_initiate", ["node00", "node01"], spec, _LOGIN_PARAMS
         )
 
         config = _rs_initiate_config(action)
@@ -1057,12 +1058,47 @@ class TestBuildRunStep:
         that had, in fact, already initiated successfully.
         """
         action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00"], _spec(OperatingSystem.UBUNTU)
+            "rs_initiate", ["node00"], _spec(OperatingSystem.UBUNTU), _LOGIN_PARAMS
         )
 
         command = " ".join(action.command)
         assert "try {" in command
         assert "AlreadyInitialized" in command
+
+    @pytest.mark.parametrize(
+        ("step_name", "params"),
+        [("rs_initiate", _LOGIN_PARAMS), ("create_pmm_monitoring_user", _USER_PARAMS)],
+    )
+    def test_run_steps_log_in_with_the_keyfile(
+        self, step_name: str, params: dict[str, str]
+    ) -> None:
+        """Log in first, with the keyFile as mongod reads it, and never through argv."""
+        strategy = PackagesInstallStrategy()
+        spec = _spec(OperatingSystem.UBUNTU)
+        script = build_step_script(
+            strategy.build_run_step(step_name, ["node00"], spec, params)
+        )
+
+        heredoc = script.split("<<'OM_BOOTSTRAP_JS'\n")[1]
+        assert heredoc.startswith(
+            "db.getSiblingDB('local').auth('__system', \"test-keyfilecontent\"); "
+        )
+        assert script.count("test-keyfilecontent") == 1
+        assert "--eval" not in script
+
+    @pytest.mark.parametrize(
+        "step_name",
+        ["rs_initiate", "create_pmm_monitoring_user", "create_pmm_automation_user"],
+    )
+    def test_run_steps_require_the_keyfile(self, step_name: str) -> None:
+        """Reject a missing keyFile, which mongod would refuse as a failed login."""
+        with pytest.raises(ValueError, match=f"{step_name} requires.*key_file_content"):
+            PackagesInstallStrategy().build_run_step(
+                step_name,
+                ["node00"],
+                _spec(OperatingSystem.UBUNTU),
+                {"username": "u", "password": "p"},
+            )
 
     @pytest.mark.parametrize(
         "step_name",
@@ -1085,7 +1121,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
 
         command = " ".join(action.command)
@@ -1099,7 +1135,7 @@ class TestBuildRunStep:
             "create_pmm_automation_user",
             ["node00"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_automation", "password": "generated-secret"},
+            params={**_USER_PARAMS, "username": "pmm_automation"},
         )
 
         command = " ".join(action.command)
@@ -1113,7 +1149,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
         script = build_step_script(action)
 
@@ -1141,7 +1177,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00", "node01", "node02"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
         script = build_step_script(action)
 
@@ -1162,7 +1198,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00", "node01", "node02"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
 
         assert (
@@ -1181,7 +1217,10 @@ class TestBuildRunStep:
         replica-set URI must not spread to it.
         """
         action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00", "node01", "node02"], _spec(OperatingSystem.UBUNTU)
+            "rs_initiate",
+            ["node00", "node01", "node02"],
+            _spec(OperatingSystem.UBUNTU),
+            _LOGIN_PARAMS,
         )
 
         command = " ".join(action.command)
@@ -1198,7 +1237,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00", "node01", "node02"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
         script = build_step_script(action)
 
@@ -1217,7 +1256,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
 
         command = " ".join(action.command)
@@ -1234,7 +1273,7 @@ class TestBuildRunStep:
             "create_pmm_monitoring_user",
             ["node00"],
             _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+            params=_USER_PARAMS,
         )
 
         command = " ".join(action.command)
@@ -1248,7 +1287,7 @@ class TestBuildRunStep:
         strategy = PackagesInstallStrategy()
         hosts = ["node00", "node01", "node02"]
         spec = _spec(OperatingSystem.UBUNTU)
-        params = {"username": "dba", "password": "chosen-secret"}
+        params = {**_LOGIN_PARAMS, "username": "dba", "password": "chosen-secret"}
 
         admin = build_step_script(
             strategy.build_run_step("create_admin_user", hosts, spec, params)
@@ -1264,109 +1303,22 @@ class TestBuildRunStep:
         )
 
 
-class TestPlanFinalizeSteps:
-    """Assert the finalize step list is fixed and OS-independent."""
+class TestFinalizeSteps:
+    """Assert the strategy has no finalize step."""
 
-    def test_returns_the_fixed_finalize_step_names(self) -> None:
-        """enable_auth, the only finalize step phase 1 needs."""
+    def test_plans_none(self) -> None:
+        """Need nothing per host once the set has its users."""
         spec = _spec(OperatingSystem.UBUNTU)
-        assert (
-            PackagesInstallStrategy().plan_finalize_steps(spec) == FINALIZE_STEP_NAMES
-        )
+        assert PackagesInstallStrategy().plan_finalize_steps(spec) == []
 
-
-class TestBuildFinalizeStep:
-    """Assert build_finalize_step rejects unknown names and enables auth correctly."""
-
-    def test_unknown_finalize_step_name_raises(self) -> None:
-        """Reject a per-host forward step name as a finalize step."""
+    def test_any_name_raises(self) -> None:
+        """Reject every name as a finalize step."""
         with pytest.raises(
             ValueError, match="not a PackagesInstallStrategy finalize step"
         ):
             PackagesInstallStrategy().build_finalize_step(
                 "configure_mongod", "node00", _spec(OperatingSystem.UBUNTU)
             )
-
-    def test_enable_auth_turns_authorization_on(self) -> None:
-        """Add the one block configure_mongod deliberately left out."""
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        command = " ".join(action.command)
-        assert "authorization: enabled" in command
-        assert f"keyFile: {KEY_FILE_PATH}" in command
-
-    def test_enable_auth_restarts_mongod(self) -> None:
-        """Restart mongod, since security.authorization only takes effect at startup."""
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        assert "systemctl restart mongod" in " ".join(action.command)
-
-    def test_enable_auth_keeps_the_replica_set_name(self) -> None:
-        """Keep every setting configure_mongod wrote when rewriting the config."""
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        command = " ".join(action.command)
-        assert 'replSetName: "rs-test"' in command
-        assert "fork: true" in command
-        assert 'path: "/var/log/mongodb/mongod.log"' in command
-
-    def test_enable_auth_probes_readiness_after_restarting(self) -> None:
-        """Follow the restart with an unauthenticated readiness probe.
-
-        ``ping`` is one of the commands MongoDB answers without credentials
-        even with ``security.authorization: enabled`` — the same one
-        ``verify`` uses after the first, auth-less start.
-        """
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        command = " ".join(action.command)
-        assert (
-            _mongosh_eval_command(
-                "db.adminCommand('ping').ok",
-                27017,
-                timeout_s=packages.MONGOD_PING_TIMEOUT_S,
-            )
-            in command
-        )
-
-    def test_enable_auth_does_not_restart_when_the_config_write_fails(
-        self, tmp_path: Path
-    ) -> None:
-        """Skip the restart when the config write fails, leaving no auth-less mongod.
-
-        Joining the heredoc, the restart, and the probe with a bare newline
-        instead of ``&&`` would let ``systemctl restart`` run regardless of
-        whether ``cat`` actually wrote the new config — confirmed here by
-        forcing the write itself to fail (read-only target file) and asserting
-        neither the ``systemctl`` nor the ``mongosh`` stand-in is ever invoked.
-        """
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        fake_config_path = tmp_path / "mongod.conf"
-        marker = tmp_path / "restart-was-called"
-        # Make the write fail (read-only target) instead of actually
-        # restarting anything, and stand in for `systemctl`/`mongosh` so a
-        # bug that *does* reach them fails loudly rather than by chance.
-        fake_config_path.touch()
-        fake_config_path.chmod(0o444)
-        called = f": > {shlex.quote(str(marker))}"
-
-        result = _run_with_stand_ins(
-            action.command[-1], tmp_path, mongosh=called, systemctl=called
-        )
-
-        assert result.returncode != 0
-        assert not marker.exists()
 
 
 def _run_with_stand_ins(
@@ -1432,19 +1384,6 @@ def _run_against_slow_mongod(
     return _run_with_stand_ins(script, tmp_path, mongosh=mongosh)
 
 
-#: The steps that wait for mongod to answer.
-_WAITING_STEPS = ["verify", "enable_auth"]
-
-
-def _build_waiting_step(step_name: str) -> StepAction:
-    """Build one of :data:`_WAITING_STEPS` for ``node00`` on Ubuntu."""
-    strategy = PackagesInstallStrategy()
-    spec = _spec(OperatingSystem.UBUNTU)
-    if step_name in FINALIZE_STEP_NAMES:
-        return strategy.build_finalize_step(step_name, "node00", spec)
-    return strategy.build_step(step_name, "node00", spec)
-
-
 class TestReadinessWait:
     """Assert the steps waiting for mongod ping until it answers, within bounds."""
 
@@ -1464,39 +1403,22 @@ class TestReadinessWait:
         assert result.returncode == 0, result.stderr
         assert int((tmp_path / "pings").read_text()) >= _ANSWERS_ON
 
-    def test_enable_auth_succeeds_once_mongod_answers(self, tmp_path: Path) -> None:
-        """Keep pinging while mongod is still starting.
-
-        PSMDB 8.0's unit returns from ``systemctl restart`` before mongod listens.
-        """
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        result = _run_against_slow_mongod(
-            action.command[-1], tmp_path, answers_on=_ANSWERS_ON
-        )
-
-        assert result.returncode == 0, result.stderr
-        assert int((tmp_path / "pings").read_text()) >= _ANSWERS_ON
-        assert "authorization: enabled" in (tmp_path / "mongod.conf").read_text()
-
-    @pytest.mark.parametrize("step_name", _WAITING_STEPS)
     def test_fails_with_mongoshs_error_when_mongod_never_answers(
-        self, step_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Give up after the wait, saying what the last ping was told."""
         monkeypatch.setattr(packages, "MONGOD_READY_WAIT_S", 2)
-        action = _build_waiting_step(step_name)
+        action = PackagesInstallStrategy().build_step(
+            "verify", "node00", _spec(OperatingSystem.UBUNTU)
+        )
 
         result = _run_against_slow_mongod(action.command[-1], tmp_path, answers_on=None)
 
         assert result.returncode != 0
         assert _REFUSED in result.stderr
 
-    @pytest.mark.parametrize("step_name", _WAITING_STEPS)
     def test_cuts_a_stalled_ping_short_and_says_so(
-        self, step_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Bound every ping, so a mongod that never replies cannot hold the step.
 
@@ -1507,7 +1429,9 @@ class TestReadinessWait:
         """
         monkeypatch.setattr(packages, "MONGOD_READY_WAIT_S", 2)
         monkeypatch.setattr(packages, "MONGOD_PING_TIMEOUT_S", 1)
-        action = _build_waiting_step(step_name)
+        action = PackagesInstallStrategy().build_step(
+            "verify", "node00", _spec(OperatingSystem.UBUNTU)
+        )
 
         result = _run_with_stand_ins(
             action.command[-1], tmp_path, mongosh="exec sleep 120"
@@ -1516,9 +1440,8 @@ class TestReadinessWait:
         assert result.returncode != 0
         assert "ping to mongod on port 27017 timed out after 1s" in result.stderr
 
-    @pytest.mark.parametrize("step_name", _WAITING_STEPS)
     def test_step_outlasts_the_longest_wait(
-        self, step_name: str, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Keep the step's timeout above the wait, however long the wait is set to.
 
@@ -1528,7 +1451,9 @@ class TestReadinessWait:
         monkeypatch.setattr(packages, "MONGOD_READY_WAIT_S", 600)
         monkeypatch.setattr(packages, "MONGOD_PING_TIMEOUT_S", 100)
 
-        action = _build_waiting_step(step_name)
+        action = PackagesInstallStrategy().build_step(
+            "verify", "node00", _spec(OperatingSystem.UBUNTU)
+        )
 
         assert action.timeout_s > 600 + 2 * 100
 
@@ -2463,23 +2388,6 @@ class TestPerMemberBindIP:
         assert 'bindIp: "0.0.0.0"' in self._config_for(
             "node00", spec, "configure_mongod"
         )
-
-    def test_enable_auth_rewrites_the_same_bind_ip(self) -> None:
-        """Keep the finalize step's rewrite on the member's address too.
-
-        ``enable_auth`` rewrites the whole of mongod.conf, so if it read the
-        run-level value it would silently undo the per-member one several steps
-        after it was applied.
-        """
-        spec = _spec(
-            OperatingSystem.UBUNTU,
-            member_configs={"node00": MemberConfig(bind_ip="10.0.0.1")},
-        )
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", spec
-        )
-
-        assert 'bindIp: "127.0.0.1,10.0.0.1"' in "\n".join(action.command)
 
 
 class TestMongodConfigQuoting:

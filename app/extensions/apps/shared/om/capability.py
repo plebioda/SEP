@@ -122,6 +122,33 @@ class _HelperGrant(BaseModel):
     by: str | None = None
 
 
+class _HelperEvent(BaseModel):
+    """Represent one entry of the host's audit history, as the helper folds it.
+
+    :param time: When it happened, the newest time for a folded entry.
+    :param event: What happened, e.g. ``approve``, ``grant``, ``use`` or ``drop``.
+    :param by: Who did it: a host admin, a PMM user, or the agent's account.
+    :param grant_id: The grant it concerns.
+    :param operation_id: The PMM operation it concerns.
+    :param action: The helper action a refusal names.
+    :param detail: The helper's own words about it.
+    :param count: How many uses or refusals the entry stands for.
+    :param failed: How many of those uses did not succeed.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    time: UTCDatetime
+    event: str
+    by: str | None = None
+    grant_id: str | None = None
+    operation_id: str | None = None
+    action: str | None = None
+    detail: str | None = None
+    count: int = 0
+    failed: int = 0
+
+
 class _HelperCheck(BaseModel):
     """Represent the helper's ``check`` result, the part the fact keeps.
 
@@ -135,6 +162,9 @@ class _HelperCheck(BaseModel):
     :param path_roots: The folders data and log paths must sit under.
     :param granted: The groups a standing grant covers now.
     :param grants: Every active grant.
+    :param unrecorded: Whether an Operations install is on the host that the
+        helper's records do not hold.
+    :param history: The host's recent audit history, newest first.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -149,6 +179,8 @@ class _HelperCheck(BaseModel):
     path_roots: list[str] = []
     granted: list[str] | None = None
     grants: list[_HelperGrant] | None = None
+    unrecorded: bool = False
+    history: list[_HelperEvent] | None = None
 
 
 class _HelperResponse(BaseModel):
@@ -182,6 +214,9 @@ class PermissionsSummary(BaseModel):
     :param path_roots: The folders data and log paths must sit under.
     :param granted: The groups a standing grant covers now.
     :param grants: Every active grant, standing or bound to one operation.
+    :param unrecorded: Whether an Operations install is on the host that the
+        helper's records do not hold, so the helper would not remove it.
+    :param history: The host's recent audit history, newest first.
     :param error: Why the helper is unusable, when it is.
     """
 
@@ -195,6 +230,8 @@ class PermissionsSummary(BaseModel):
     path_roots: list[str] = []
     granted: list[str] = []
     grants: list[_HelperGrant] = []
+    unrecorded: bool = False
+    history: list[_HelperEvent] = []
     error: str | None = None
 
 
@@ -487,4 +524,6 @@ def permissions_summary(raw: str | None) -> PermissionsSummary:
         path_roots=check.path_roots,
         granted=check.granted or [],
         grants=check.grants or [],
+        unrecorded=check.unrecorded,
+        history=check.history or [],
     )
