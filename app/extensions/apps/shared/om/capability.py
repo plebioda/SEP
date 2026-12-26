@@ -134,6 +134,7 @@ class _HelperEvent(BaseModel):
     :param detail: The helper's own words about it.
     :param count: How many uses or refusals the entry stands for.
     :param failed: How many of those uses did not succeed.
+    :param kept: How many of those uses left a folder the helper did not create.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -147,6 +148,7 @@ class _HelperEvent(BaseModel):
     detail: str | None = None
     count: int = 0
     failed: int = 0
+    kept: int = 0
 
 
 class _HelperCheck(BaseModel):

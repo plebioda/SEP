@@ -228,6 +228,7 @@ class TestPermissions:
                     "operation_id": "op-1",
                     "count": 7,
                     "failed": 1,
+                    "kept": 1,
                 }
             ],
         }
